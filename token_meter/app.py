@@ -2871,7 +2871,11 @@ _work_settings_lock = threading.Lock()
 
 
 def work_insights_supported():
-    """Work insights rely on a local Ollama model and are supported on macOS only for now."""
+    """Enable Work insights where the managed Ollama package is supported."""
+    if _PLATFORM_SERVICES.platform_id == "windows":
+        import platform
+        return (sys.platform == "win32" and sys.getwindowsversion().build >= 19045
+                and platform.machine().lower() == "amd64")
     return _PLATFORM_SERVICES.platform_id == "macos"
 
 
@@ -8384,10 +8388,14 @@ def work_setup():
                 notify_work_insights()
                 work_connection_changed()
 
-            _work_setup_instance = _work_setup.WorkSetup(
-                **_work_setup.default_paths(), get_settings=work_insights_settings,
-                set_ollama_url=use_url, on_ready=ready,
-                log=lambda message: print(f"work setup: {message}", file=sys.stderr, flush=True))
+            options = dict(get_settings=work_insights_settings, set_ollama_url=use_url, on_ready=ready,
+                           log=lambda message: print(f"work setup: {message}", file=sys.stderr, flush=True))
+            if _PLATFORM_SERVICES.platform_id == "windows":
+                from token_meter.services.work_setup_windows import WindowsWorkSetup
+                root = os.path.join(_PLATFORM_SERVICES.resolve_paths().data_home, "Token Meter")
+                _work_setup_instance = WindowsWorkSetup(root=root, **options)
+            else:
+                _work_setup_instance = _work_setup.WorkSetup(**_work_setup.default_paths(), **options)
         return _work_setup_instance
 
 

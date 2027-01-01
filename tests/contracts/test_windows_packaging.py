@@ -752,6 +752,7 @@ class WindowsPackagingContracts(unittest.TestCase):
         self.assertIn("tokens unavailable", payload["panel_text_unavailable"])
         self.assertIn("cost unavailable", payload["panel_text_unavailable"])
         self.assertTrue(payload["panel_constructed"])
+        self.assertEqual(payload["work_menu_states"], ["hidden", "indefinite", "resume"])
 
     @unittest.skipUnless(os.name == "nt", "Windows-native CMD validation")
     def test_local_windows_wrapper_executes_stub_and_preserves_exit_code(self):

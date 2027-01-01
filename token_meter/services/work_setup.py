@@ -70,7 +70,7 @@ REASONS = ("network", "verify", "disk_space", "memory", "ollama_start", "ollama_
            "internal")
 # Bounded, content-free detail codes that say which check failed; shown on the Work page and in status.
 DETAILS = ("size", "hash", "archive", "signature", "http_status", "tls", "timeout", "connection", "curl",
-           "disk", "start_timeout", "import_failed", "")
+           "disk", "start_timeout", "port_in_use", "remote_model", "import_failed", "")
 # A download is tried this many times (resuming each time) before setup fails; then curl gets one try.
 DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_RETRY_S = (5, 20)

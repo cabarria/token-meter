@@ -584,15 +584,29 @@ class MemoryGuardTests(unittest.TestCase):
             service.step()
             self.assertNotEqual(service.reason, "low_memory", memory)
 
-    def test_the_real_probe_reads_macos_memory(self):
+    def test_the_real_probe_reads_memory_on_supported_platforms(self):
         reading = REAL_MEMORY_PROBE()
-        if sys.platform != "darwin":
+        if sys.platform not in ("darwin", "win32"):
             self.assertIsNone(reading)
             return
         available, total, pressure = reading
         self.assertGreater(total, 0)
         self.assertTrue(0 <= available <= total)
-        self.assertIn(pressure, (1, 2, 4))
+        self.assertIn(pressure, (None,) if sys.platform == "win32" else (1, 2, 4))
+
+    def test_windows_blocks_inference_when_power_or_memory_cannot_be_read(self):
+        service, _ = self.service([(None, None, None)])
+        with mock.patch.object(W.sys, "platform", "win32"):
+            service.step()
+            self.assertEqual(service.reason, "memory_unavailable")
+            service.memory_probe = lambda: (12 * self.GB, 24 * self.GB, None)
+            service.power_probe = lambda: None
+            service.step()
+            self.assertEqual(service.reason, "power_unavailable")
+            service.power_probe = lambda: "battery"
+            service.step()
+            self.assertEqual(service.reason, "on_battery")
+            self.assertFalse(FakeClient.prompts)
 
 
 class PromptAndReadoutTests(unittest.TestCase):
@@ -1145,7 +1159,7 @@ class ServiceTests(unittest.TestCase):
         values = W.normalize_settings({"enabled": True, "backfill_days": 0, "rate_per_minute": 10})
         service = W.WorkInsightsService(os.path.join(self.tmp.name, "spin.sqlite3"), lambda: values,
                                         client_factory=FakeClient, clock=clock, monotonic=clock,
-                                        sleep=event_sleep, load_probe=lambda: 0.1)
+                                        sleep=event_sleep, load_probe=lambda: 0.1, power_probe=lambda: "ac")
         service.observe("s1", turns("hello"))
         service.wake.set()
         service.step()
@@ -1776,9 +1790,20 @@ class AppContractTests(unittest.TestCase):
             self.assertTrue(meter.work_insights_settings(self.settings)["enabled"])
 
     def test_platform_gate_follows_the_platform_service(self):
-        self.assertEqual(meter.work_insights_supported(), meter._PLATFORM_SERVICES.platform_id == "macos")
+        import platform
+        for host, machine, build, expected in (
+            ("macos", "arm64", 0, True), ("linux", "amd64", 0, False),
+            ("windows", "AMD64", 19045, True), ("windows", "AMD64", 19044, False),
+            ("windows", "ARM64", 26100, False),
+        ):
+            with self.subTest(host=host, machine=machine, build=build), \
+                    mock.patch.object(meter, "_PLATFORM_SERVICES", mock.Mock(platform_id=host)), \
+                    mock.patch.object(platform, "machine", return_value=machine), \
+                    mock.patch.object(sys, "platform", "win32" if host == "windows" else host), \
+                    mock.patch.object(sys, "getwindowsversion", return_value=mock.Mock(build=build), create=True):
+                self.assertIs(meter.work_insights_supported(), expected)
 
-    def test_page_hides_work_off_macos(self):
+    def test_page_hides_work_on_unsupported_hosts(self):
         with open(DASHBOARD_PAGE,
                   encoding="utf-8") as handle:
             page = handle.read()
@@ -1822,10 +1847,10 @@ class AppContractTests(unittest.TestCase):
                   encoding="utf-8") as handle:
             page = handle.read()
         self.assertIn("<option value=auto>Automatic (default)</option>", page)
-        self.assertIn('id=work-rate aria-description="Automatic: up to 60 a minute while the CPU is mostly idle', page)
-        self.assertIn('data-tip="Automatic: up to 60 a minute while the CPU is mostly idle', page)
-        self.assertIn("rests between labels so the model works a small share of the time", page)
-        self.assertIn("slows or waits when this Mac runs warm.", page)
+        self.assertIn('id=work-rate aria-description="Automatic: up to 5 a minute on Windows.', page)
+        self.assertIn('data-tip="Automatic: up to 5 a minute on Windows.', page)
+        self.assertIn("when plugged in and mostly idle", page)
+        self.assertIn("Automatic pacing also rests between labels.", page)
         self.assertNotIn("id=work-rate-hint", page)
         self.assertNotIn("(default)</option><option value=10>", page)  # 5 is no longer the default
         self.assertIn("rate_per_minute:event.target.value==='auto'?'auto':Number(event.target.value)", page)
@@ -2366,7 +2391,7 @@ process.stdout.write(JSON.stringify(out));
         ):
             self.assertIn(phrase, heading.group(1))
         self.assertIn("<div class=subline>Reads your prompts and file names with a local Ollama model; stores only labels and counts.</div>", card)
-        self.assertIn("Turning this on sets everything up in the background", card)
+        self.assertIn("Sets up Ollama and Google’s Gemma model in the background", card)
         self.assertIn("'/work-insights/setup'", self.page)
 
     def test_work_state_is_declared_before_the_initial_route_runs(self):
