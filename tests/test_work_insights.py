@@ -1504,6 +1504,53 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         self._reply(status, body)
 
 
+class VllmClientTests(unittest.TestCase):
+    def test_settings_round_trip_and_skip_managed_ollama(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(meter, "work_insights_supported", return_value=True):
+            path = os.path.join(directory, "settings.json")
+            self.assertEqual(meter.work_insights_settings(path)["vllm_url"], "")
+            self.assertFalse(meter.set_work_insights_settings({"vllm_url": "http://10.0.0.1"}, path)["ok"])
+            result = meter.set_work_insights_settings({"enabled": True, "vllm_url": "http://localhost"}, path)
+            self.assertTrue(result["ok"])
+            settings = meter.work_insights_settings(path)
+            self.assertEqual(settings["vllm_url"], "http://127.0.0.1:8000")
+            self.assertFalse(meter.set_work_insights_settings({"vllm_url": settings["vllm_url"]}, path)["changed"])
+            with mock.patch.object(meter, "work_insights_settings", return_value=settings), \
+                    mock.patch.object(meter, "work_setup") as managed:
+                self.assertFalse(meter.start_work_setup(automatic=True))
+            managed.assert_not_called()
+            self.assertTrue(meter.set_work_insights_settings({"vllm_url": ""}, path)["ok"])
+            self.assertEqual(meter.work_insights_settings(path)["vllm_url"], "")
+
+    def test_catalog_requires_the_configured_base_model(self):
+        client = W.VllmClient("http://localhost", "classifier", owner_check=lambda *_: True)
+        with mock.patch.object(client, "_request", return_value={
+            "data": [{"id": "classifier", "parent": "base", "root": "/model"}],
+        }) as request:
+            with self.assertRaises(W.ClassifierError):
+                client.model_digest()
+            request.return_value["data"][0]["parent"] = None
+            self.assertEqual(len(client.model_digest()), 24)
+
+    def test_completions_adapt_to_the_existing_confidence_readout(self):
+        client = W.VllmClient("http://localhost:8000", "classifier", owner_check=lambda *_: True)
+        with mock.patch.object(client, "_request", return_value={
+            "choices": [{"logprobs": {"top_logprobs": [{"A": -0.1, " B": -4.0}]}}],
+        }) as request:
+            result = client.classify("synthetic", 2)
+        self.assertEqual(request.call_args.args[:2], ("POST", "/v1/completions"))
+        self.assertEqual(request.call_args.args[2]["max_tokens"], 1)
+        self.assertGreater(W.read_distribution(result, ["A", "B"])[0], 0.9)
+
+    def test_owner_is_checked_before_catalog(self):
+        client = W.VllmClient("http://127.0.0.1:8000", "classifier", owner_check=lambda *_: False)
+        with mock.patch.object(client, "verify_owner", side_effect=W.ClassifierError("setup", "endpoint_not_owned")), \
+                mock.patch.object(client, "_request") as request:
+            with self.assertRaises(W.ClassifierError):
+                client.model_digest()
+        request.assert_not_called()
+
+
 class OllamaClientTests(unittest.TestCase):
     def setUp(self):
         self.server = meter.TokenMeterHTTPServer(("127.0.0.1", 0), FakeOllama)
@@ -2016,7 +2063,7 @@ class SurfaceContractTests(unittest.TestCase):
                        "id=w-tier-mix", "id=w-effort-mix", "id=w-suggest-cards", "Possible saving",
                        "<option value=1d>1 day</option><option value=7d>1 week</option><option value=30d>1 month</option>",
                        "id=w-module-tags", "id=w-module-rhythm", "id=w-opportunities",
-                       "text goes only to Ollama on this machine", "'var(--w-pending)'", "'var(--w-unclear)'"):
+                       "text goes only to the classifier on this machine", "'var(--w-pending)'", "'var(--w-unclear)'"):
             self.assertTrue(marker in self.page, marker)
         self.assertLess(self.page.index("id=w-module-sizing"), self.page.index("id=w-module-breakdown"))
         for removed in ("<h3>How sessions ended</h3>", "id=w-module-allocation", "id=w-module-economics",
@@ -2184,7 +2231,7 @@ process.stdout.write(JSON.stringify({
         script = """
 const fs=require('fs');const page=fs.readFileSync(process.argv[1],'utf8');
 function extract(name){let start=page.indexOf(`function ${name}(`);let i=page.indexOf('{',start),depth=0;for(;i<page.length;i++){if(page[i]==='{')depth++;else if(page[i]==='}'&&--depth===0)return page.slice(start,i+1);}}
-const nodes={'work-model':{value:'token-meter-gemma'},'work-url':{value:'http://127.0.0.1:11434'},'work-save':{disabled:false},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
+const nodes={'work-model':{value:'token-meter-gemma'},'work-url':{value:'http://127.0.0.1:11434'},'work-vllm-url':{value:''},'work-save':{disabled:false},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
 var WORK_UNSAVED_NOTE=' Other changes are not saved yet.';var WORK_SETTINGS={settings:{model:'token-meter-gemma',ollama_url:'http://127.0.0.1:11434',areas:[{name:'A',description:'a',extra:1}]}};
 var workAreasDraft=[{name:'A',description:'a'}];
 eval(['workSettingsDraft','workSettingsDirty','updateWorkSaveState'].map(extract).join('\\n'));
@@ -2193,6 +2240,7 @@ check();
 nodes['work-model'].value='other';check();const unsaved=nodes['work-settings-status'].textContent;
 nodes['work-model'].value='token-meter-gemma ';check();
 const resaved=nodes['work-settings-status'].textContent;workAreasDraft[0].description='b';check();workAreasDraft[0].description='a  ';check();
+nodes['work-vllm-url'].value='http://localhost:8000';check();nodes['work-vllm-url'].value='';check();
 workAreasDraft[0].description='a';workAreasDraft.push({name:'',description:''});check();
 workAreasDraft.pop();check();
 WORK_SETTINGS=null;check();
@@ -2201,7 +2249,7 @@ process.stdout.write(JSON.stringify({out,unsaved,resaved}));
         got = json.loads(subprocess.run(["node", "-e", script, page_path], capture_output=True, text=True,
                                         check=True).stdout)
         # disabled when saved; live after a change; spaces are not a change; areas count; null = disabled
-        self.assertEqual(got["out"], [True, False, True, False, True, False, True, True])
+        self.assertEqual(got["out"], [True, False, True, False, True, False, True, False, True, True])
         self.assertEqual((got["unsaved"], got["resaved"]), ("Unsaved changes", ""))
         with open(page_path, encoding="utf-8") as handle:
             page = handle.read()
@@ -2213,7 +2261,7 @@ process.stdout.write(JSON.stringify({out,unsaved,resaved}));
         script = """
 const fs=require('fs');const page=fs.readFileSync(process.argv[1],'utf8');
 function extract(name){let start=page.indexOf(`async function ${name}(`);if(start<0)start=page.indexOf(`function ${name}(`);let i=page.indexOf('{',start),depth=0;for(;i<page.length;i++){if(page[i]==='{')depth++;else if(page[i]==='}'&&--depth===0)return page.slice(start,i+1);}}
-const nodes={'work-model':{value:'m'},'work-url':{value:'u'},'work-save':{disabled:true},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
+const nodes={'work-model':{value:'m'},'work-url':{value:'u'},'work-vllm-url':{value:''},'work-save':{disabled:true},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
 const saved={model:'m',ollama_url:'u',areas:[{name:'A',description:'a'}],pause_on_battery:true};
 var WORK_UNSAVED_NOTE=' Other changes are not saved yet.';var WORK_SETTINGS={settings:saved},workAreasDraft=[{name:'A',description:'a'}],workLastLoadedAt=1;
 function renderWorkAreas(){updateWorkSaveState();}
@@ -2384,14 +2432,14 @@ process.stdout.write(JSON.stringify(out));
             "reads the prompts you typed, the last few lines of the assistant reply",
             "the names of the files the agent changed for each request",
             "It never reads file contents or tool output",
-            "Text goes only to the Ollama address below on this machine",
+            "Text goes only to the selected local classifier",
             "cloud models are refused",
             "the names of files you uploaded",
             "Token Meter stores labels and counts, never text, file names, or commands",
         ):
             self.assertIn(phrase, heading.group(1))
-        self.assertIn("<div class=subline>Reads your prompts and file names with a local Ollama model; stores only labels and counts.</div>", card)
-        self.assertIn("Sets up Ollama and Google’s Gemma model in the background", card)
+        self.assertIn("<div class=subline>Reads your prompts and file names with a local model. Stores only labels and counts.</div>", card)
+        self.assertIn("Uses your configured local vLLM server or sets up Ollama", card)
         self.assertIn("'/work-insights/setup'", self.page)
 
     def test_work_state_is_declared_before_the_initial_route_runs(self):

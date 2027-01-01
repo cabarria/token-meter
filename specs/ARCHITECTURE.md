@@ -580,7 +580,7 @@ thread-local slot; the service keeps unlabeled,
 cleaned, skeleton-compressed text in a bounded in-memory queue (256 items) and
 records overflow only as a content-free backlog row. One worker thread paces
 requests (token bucket, pause, battery/load/latency throttle), calls a
-validated loopback Ollama URL, and writes salted turn/session keys, enum
+validated loopback classifier URL, and writes salted turn/session keys, enum
 labels, confidences, taxonomy hash, and model digest to a private SQLite
 ledger. Backlog refill re-loads a source through the normal adapter path; the
 worker never parses traces. Choice questions average both option orders to
@@ -822,7 +822,11 @@ Ollama endpoint with redirects refused; remote or cloud Ollama models are
 rejected by a local `/api/tags` check before every model request, preceded by a check
 that the listener on that port belongs to the user's account (`OllamaClient.verify_owner`;
 otherwise setup reason `endpoint_not_owned`, `endpoint_unverified` when the probe cannot
-decide, or `unreachable` when nothing listens). The ledger, logs, and
+decide, or `unreachable` when nothing listens). An explicitly configured
+vLLM server uses the same loopback, ownership, redirect, and response size
+checks. Its model catalog must advertise the configured base model before each
+completion. The user maintains the local checkpoint and server lifecycle.
+vLLM completion log probabilities feed the same readout as Ollama. The ledger, logs, and
 projections carry labels and reason codes only; `/work` and session tags are
 allowlisted aggregates and enums.
 

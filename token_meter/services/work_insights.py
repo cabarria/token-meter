@@ -357,14 +357,16 @@ def normalize_areas(values):
     return areas
 
 
-def validate_ollama_url(value):
+def validate_ollama_url(value, *, backend="Ollama", default_port=11434):
     """Accept only plain-HTTP loopback URLs with no path, query, or credentials."""
     raw = str(value or "").strip().rstrip("/")
+    if len(raw) > 120:
+        raise ValueError(f"The {backend} URL is too long.")
     parsed = urllib.parse.urlsplit(raw)
     if parsed.scheme != "http" or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("The Ollama URL must be http:// on this machine.")
+        raise ValueError(f"The {backend} URL must be http:// on this machine.")
     if parsed.path not in ("", "/"):
-        raise ValueError("The Ollama URL must not include a path.")
+        raise ValueError(f"The {backend} URL must not include a path.")
     host = (parsed.hostname or "").lower()
     if host == "localhost":
         host = "127.0.0.1"
@@ -373,13 +375,19 @@ def validate_ollama_url(value):
             if not ipaddress.ip_address(host).is_loopback:
                 raise ValueError
         except ValueError:
-            raise ValueError("The Ollama URL must use 127.0.0.1, localhost, or ::1.") from None
+            raise ValueError(f"The {backend} URL must use 127.0.0.1, localhost, or ::1.") from None
     try:
-        port = parsed.port or 11434
+        port = parsed.port if parsed.port is not None else default_port
+        if port == 0:
+            raise ValueError
     except ValueError:
-        raise ValueError("The Ollama URL port is invalid.") from None
+        raise ValueError(f"The {backend} URL port is invalid.") from None
     display_host = f"[{host}]" if ":" in host else host
     return f"http://{display_host}:{port}"
+
+
+def validate_vllm_url(value):
+    return "" if value == "" else validate_ollama_url(value, backend="vLLM", default_port=8000)
 
 
 def default_settings():
@@ -393,6 +401,7 @@ def default_settings():
         "backfill_days": 90,
         "model": DEFAULT_MODEL,
         "ollama_url": DEFAULT_URL,
+        "vllm_url": "",
         "areas": [dict(area) for area in DEFAULT_AREAS],
         "areas_version": AREAS_VERSION,
     }
@@ -428,6 +437,12 @@ def normalize_settings(raw):
         settings["ollama_url"] = validate_ollama_url(raw.get("ollama_url") or DEFAULT_URL)
     except ValueError:
         pass
+    if raw.get("vllm_url"):
+        try:
+            settings["vllm_url"] = validate_vllm_url(raw["vllm_url"])
+        except ValueError:
+            # Fail closed if an explicitly selected endpoint is invalid.
+            settings["enabled"] = False
     stored = raw.get("areas")
     if isinstance(stored, list):
         # A saved area whose name became reserved keeps its place under a distinct name.
@@ -701,13 +716,13 @@ def listener_owned_by_current_user(host, port):
     return _listener_owner.listener_owned_by_current_user(host, port)
 
 
-class OllamaClient:
+class LoopbackClient:
     """Minimal loopback client. Raises ClassifierError with bounded reason codes."""
 
     def __init__(self, url, model, owner_check=None):
-        parsed = urllib.parse.urlsplit(validate_ollama_url(url))
+        parsed = urllib.parse.urlsplit(self.validate_url(url))
         self.host = parsed.hostname
-        self.port = parsed.port or 11434
+        self.port = parsed.port
         self.model = model
         self.owner_check = owner_check or listener_owned_by_current_user
 
@@ -754,6 +769,10 @@ class OllamaClient:
         except ValueError:
             raise ClassifierError("item", "invalid_json") from None
 
+
+class OllamaClient(LoopbackClient):
+    validate_url = staticmethod(validate_ollama_url)
+
     def version(self):
         return self._request("GET", "/api/version", timeout=2.0)
 
@@ -793,6 +812,39 @@ class OllamaClient:
             self._request("POST", "/api/generate", {"model": self.model, "keep_alive": 0}, timeout=5.0)
         except ClassifierError:
             pass
+
+
+class VllmClient(LoopbackClient):
+    validate_url = staticmethod(validate_vllm_url)
+
+    def model_digest(self):
+        self.verify_owner()
+        catalog = self._request("GET", "/v1/models", timeout=5.0)
+        models = catalog.get("data") if isinstance(catalog, dict) else None
+        for entry in models if isinstance(models, list) else ():
+            if isinstance(entry, dict) and entry.get("id") == self.model and not entry.get("parent"):
+                root = entry.get("root")
+                if not isinstance(root, str) or not root or "://" in root:
+                    continue
+                # A served name identifies the revision when the server uses immutable model aliases.
+                return hashlib.sha256(f"vllm\0{self.model}\0{root}".encode()).hexdigest()[:24]
+        raise ClassifierError("setup", "model_missing")
+
+    def classify(self, prompt, timeout):
+        result = self._request("POST", "/v1/completions", {
+            "model": self.model, "prompt": prompt, "stream": False, "temperature": 0,
+            "max_tokens": 1, "logprobs": 20,
+        }, timeout=timeout)
+        try:
+            top = result["choices"][0]["logprobs"]["top_logprobs"][0]
+            return {"logprobs": [{"top_logprobs": [
+                {"token": token, "logprob": prob} for token, prob in top.items()
+            ]}]}
+        except (AttributeError, IndexError, KeyError, TypeError):
+            raise ClassifierError("item", "no_logprobs") from None
+
+    def unload(self):
+        """The separately managed server owns model residency."""
 
 
 # ---------------------------------------------------------------- ledger
@@ -1397,7 +1449,7 @@ class WorkInsightsService:
         try:
             distributions = []
             for prompt, labels, _keys in rendered:
-                if not self._may_send(generation):
+                if not self._may_send(generation, settings):
                     return 0.0
                 resource_wait = self._resource_wait(settings)
                 if resource_wait:
@@ -1621,12 +1673,17 @@ class WorkInsightsService:
 
     def _unload(self, settings):
         if self.loaded:
-            self.client_factory(settings["ollama_url"], settings["model"]).unload()
+            self._client(settings).unload()
             self.loaded = False
+
+    def _client(self, settings):
+        if settings.get("vllm_url"):
+            return VllmClient(settings["vllm_url"], settings["model"])
+        return self.client_factory(settings["ollama_url"], settings["model"])
 
     def _low_memory(self, settings, reason="low_memory"):
         """Free the model's memory and wait; each scheduled recheck that is still short waits twice as long."""
-        client = self.client_factory(settings["ollama_url"], settings["model"])
+        client = self._client(settings)
         resident = getattr(client, "resident", None)
         # The model can still be resident from before a restart; unload it only when Ollama lists it, so the
         # unload request itself never loads it.
@@ -1641,12 +1698,14 @@ class WorkInsightsService:
         self._set(STATE_THROTTLED, reason, wait)
         return wait
 
-    def _may_send(self, generation):
+    def _may_send(self, generation, selected):
         """Gate every model request on enablement, pause, clear, and the rate limit."""
         while True:
             settings = self.settings_provider()
             if (not settings["enabled"] or is_paused(settings, self.clock())
-                    or generation != self.generation):
+                    or generation != self.generation
+                    or any(settings.get(key) != selected.get(key)
+                           for key in ("model", "ollama_url", "vllm_url"))):
                 return False
             # Re-read on every pass, so a rest that outlasts a cool reading uses the fresh state: a warmer Mac
             # rests longer from this call on, and a Mac that got too warm stops here (the next step unloads).
@@ -1699,7 +1758,7 @@ class WorkInsightsService:
             return 5.0
         if self.state in (STATE_BACKOFF, STATE_SETUP, STATE_STORAGE) and now < self.retry_at:
             return min(5.0, self.retry_at - now)
-        client = self.client_factory(settings["ollama_url"], settings["model"])
+        client = self._client(settings)
         self._maybe_refill()
         item = self._next_item()
         commit = self._next_commit()
@@ -1764,14 +1823,13 @@ class WorkInsightsService:
             try:
                 distributions = []
                 for prompt, labels, _keys in rendered:
-                    if not self._may_send(generation):
+                    if not self._may_send(generation, settings):
                         return 0.0
                     # Checked before every call: one item takes up to six calls, minutes apart at a slow pace.
                     resource_wait = self._resource_wait(settings)
                     if resource_wait:
                         return resource_wait
-                    # A cheap local /api/tags lookup before every request, so a name re-pointed
-                    # to a remote or cloud model is refused before any text is sent to it.
+                    # Recheck the same-user listener and its model catalog before sending text.
                     failed = self._check_digest(client, settings)
                     if failed is not None:
                         return failed
