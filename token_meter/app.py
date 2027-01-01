@@ -3069,6 +3069,8 @@ def software_update_status(settings_path=None, status_path=None):
         state = "available"
     elif phase == "current":
         state = "current"
+    elif phase == "waiting_for_fork":
+        state = "waiting_for_fork"
     elif phase in {"available", "error", "failed"}:
         state = "attention"
     else:
@@ -3176,10 +3178,22 @@ def check_for_software_update(
             }, status_path)
             return software_update_status(settings_path, status_path)
         try:
+            split_sources = (
+                _PLATFORM_SERVICES.platform_id == "windows"
+                and {"origin", "upstream"}.issubset(_run_update_git(checkout, ["remote"], runner).splitlines())
+            )
+            if split_sources and upstream != "origin/main":
+                _persist_update_status({
+                    "phase": "error", "error_code": "install_source_not_fork", "checked_at": now,
+                }, status_path)
+                return software_update_status(settings_path, status_path)
             _run_update_git(
                 checkout, ["fetch", "--quiet", "--prune", "--no-tags", remote],
                 runner, UPDATE_FETCH_TIMEOUT_S,
             )
+            if split_sources:
+                _run_update_git(checkout, ["fetch", "--quiet", "--no-tags", "upstream",
+                                           "+refs/heads/main:refs/remotes/upstream/main"], runner)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             _persist_update_status({
                 "phase": "error", "error_code": "fetch_failed", "checked_at": now,
@@ -3202,19 +3216,22 @@ def check_for_software_update(
             dirty = bool(_run_update_git(checkout, ["status", "--porcelain"], runner))
             if min(ahead, behind) < 0 or not current_revision or not latest_revision:
                 raise ValueError("invalid revision state")
+            waiting_for_fork = split_sources and int(_run_update_git(
+                checkout, ["rev-list", "--count", f"{latest_revision}..refs/remotes/upstream/main"], runner,
+            )) > 0
         except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
             _persist_update_status({
                 "phase": "error", "error_code": "inspect_failed", "checked_at": now,
             }, status_path)
             return software_update_status(settings_path, status_path)
-        available = behind > 0
-        can_update = bool(available and ahead == 0 and not dirty)
+        available = waiting_for_fork or behind > 0
+        can_update = bool(available and not waiting_for_fork and ahead == 0 and not dirty)
         error_code = (
-            "diverged_checkout" if available and ahead > 0
-            else ("dirty_checkout" if available and dirty else "")
+            "diverged_checkout" if behind and not waiting_for_fork and ahead > 0
+            else ("dirty_checkout" if behind and not waiting_for_fork and dirty else "")
         )
         _persist_update_status({
-            "phase": "available" if available else "current",
+            "phase": "waiting_for_fork" if waiting_for_fork else "available" if available else "current",
             "error_code": error_code,
             "current_revision": current_revision,
             "latest_revision": latest_revision,
@@ -10653,7 +10670,7 @@ def menubar_software_update(status=None):
     state = str(status.get("state") or "waiting")
     allowed_states = {
         "disabled", "waiting", "checking", "current",
-        "available", "updating", "updated", "attention",
+        "available", "updating", "updated", "attention", "waiting_for_fork",
     }
     if state not in allowed_states:
         state = "attention"

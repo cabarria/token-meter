@@ -58,6 +58,7 @@ function renderSoftwareUpdate(status){
  const badge={
   disabled:'Checks off',waiting:'Waiting',checking:'Checking',available:'Update ready',
   updating:'Updating',updated:'Updated',current:'Up to date',attention:'Needs attention',
+  waiting_for_fork:'Waiting for fork sync',
  }[state]||'Unavailable';
  $('update-settings-badge').textContent=badge;
  $('update-settings-status').className=`settingsStatus ${['attention'].includes(state)?'warn':['available','updated','current'].includes(state)?'good':''}`;
@@ -73,11 +74,13 @@ function renderSoftwareUpdate(status){
  }
  const showNotice=Boolean(
   (status.available&&status.can_update)
+  || state==='waiting_for_fork'
   || (softwareUpdateTarget&&status.updating)
  );
  $('update-notice').hidden=!showNotice;
  $('update-notice').disabled=!!status.updating;
- $('update-notice').textContent=status.updating?'Updating…':'New update available';
+ $('update-notice').textContent=status.updating?'Updating…':state==='waiting_for_fork'?'Upstream update available':'New update available';
+ if(state==='waiting_for_fork')softwareUpdateTarget='';
  document.body.classList.toggle('updateReady',showNotice);
  if(softwareUpdateTarget&&['updated','current'].includes(state)
     &&status.current_revision===softwareUpdateTarget){
@@ -218,6 +221,7 @@ $('update-check').onclick=async()=>{
  }
 };
 $('update-notice').onclick=async()=>{
+ if(SOFTWARE_UPDATE?.state==='waiting_for_fork'){setHashRoute('settings-updates');return;}
  if(!SOFTWARE_UPDATE?.can_update||SOFTWARE_UPDATE.updating)return;
  softwareUpdateTarget=SOFTWARE_UPDATE.latest_revision||'';
  $('update-notice').disabled=true;$('update-notice').textContent='Starting update…';

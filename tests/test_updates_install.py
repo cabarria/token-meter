@@ -218,6 +218,7 @@ class SoftwareUpdateTests(unittest.TestCase):
             status_path = Path(tmp) / "update-status.json"
             calls = []
             outputs = {
+                ("remote",): "origin",
                 ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"):
                     "origin/main\n",
                 ("rev-parse", "--abbrev-ref", "HEAD"): "main\n",
@@ -245,11 +246,66 @@ class SoftwareUpdateTests(unittest.TestCase):
         self.assertIn(("fetch", "--quiet", "--prune", "--no-tags", "origin"), calls)
         self.assertNotIn(tmp, json.dumps(status))
 
+    def test_windows_reports_upstream_updates_but_only_offers_synced_fork_revisions(self):
+        windows = meter.platform_services("windows", environment={}, home=r"C:\Users\example")
+        for upstream_missing, fork_behind, state, install in (
+            (2, 0, "waiting_for_fork", False),
+            (2, 1, "waiting_for_fork", False),
+            (0, 1, "available", True),
+            (0, 0, "current", False),
+        ):
+            with self.subTest(upstream_missing=upstream_missing, fork_behind=fork_behind), \
+                    tempfile.TemporaryDirectory() as tmp:
+                fork = ("b" if fork_behind else "a") * 40
+                outputs = {
+                    ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"): "origin/main",
+                    ("rev-parse", "--abbrev-ref", "HEAD"): "main",
+                    ("remote",): "origin\nupstream",
+                    ("fetch", "--quiet", "--prune", "--no-tags", "origin"): "",
+                    ("fetch", "--quiet", "--no-tags", "upstream",
+                     "+refs/heads/main:refs/remotes/upstream/main"): "",
+                    ("rev-parse", "HEAD"): "a" * 40,
+                    ("rev-parse", "@{upstream}"): fork,
+                    ("rev-list", "--left-right", "--count", "HEAD...@{upstream}"): f"0 {fork_behind}",
+                    ("rev-list", "--count", f"{fork}..refs/remotes/upstream/main"): str(upstream_missing),
+                    ("status", "--porcelain"): "",
+                }
+                with mock.patch.object(meter, "_PLATFORM_SERVICES", windows), \
+                        mock.patch.object(meter.shutil, "which", return_value="git"):
+                    status = meter.check_for_software_update(
+                        checkout=tmp, runner=self.runner(outputs, []), settings_path=str(self.enabled_settings(tmp)),
+                        status_path=str(Path(tmp) / "update-status.json"),
+                    )
+                self.assertEqual(status["state"], state)
+                self.assertEqual(status["latest_revision"], fork)
+                self.assertIs(status["can_update"], install)
+                if upstream_missing:
+                    self.assertIn("waiting for fork sync", status["message"].lower())
+
+    def test_windows_split_sources_requires_origin_main_before_fetching(self):
+        windows = meter.platform_services("windows", environment={}, home=r"C:\Users\example")
+        for tracking in ("upstream/main", "other/main", "origin/release/main"):
+            with self.subTest(tracking=tracking), tempfile.TemporaryDirectory() as tmp:
+                outputs = {
+                    ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"): tracking,
+                    ("rev-parse", "--abbrev-ref", "HEAD"): "main",
+                    ("remote",): "origin\nother\nupstream",
+                }
+                with mock.patch.object(meter, "_PLATFORM_SERVICES", windows), \
+                        mock.patch.object(meter.shutil, "which", return_value="git"):
+                    status = meter.check_for_software_update(
+                        checkout=tmp, runner=self.runner(outputs, []), settings_path=str(self.enabled_settings(tmp)),
+                        status_path=str(Path(tmp) / "update-status.json"),
+                    )
+                self.assertFalse(status["can_update"])
+                self.assertIn("Track origin/main", status["message"])
+
     def test_available_update_fails_closed_when_checkout_is_dirty(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = self.enabled_settings(tmp)
             status_path = Path(tmp) / "update-status.json"
             outputs = {
+                ("remote",): "origin",
                 ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"):
                     "origin/main\n",
                 ("rev-parse", "--abbrev-ref", "HEAD"): "main\n",
