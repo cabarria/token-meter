@@ -27,7 +27,7 @@ def _update_message(state, error_code="", latest_revision=""):
         "source_unavailable": "The installed source checkout is unavailable.",
         "git_unavailable": "Git is unavailable, so Token Meter cannot check for updates.",
         "upstream_unavailable": "The source checkout has no usable tracking upstream.",
-        "install_source_is_upstream": "Track the fork’s main branch for installations when using an upstream check remote.",
+        "install_source_not_fork": "Track origin/main for installations when using an upstream check remote.",
         "unsupported_update_branch": "Automatic updates require a main checkout tracking a remote main branch.",
         "fetch_failed": "Token Meter could not fetch the configured Git upstream.",
         "inspect_failed": "Token Meter could not compare the installed and upstream revisions.",

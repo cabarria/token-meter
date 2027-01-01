@@ -160,8 +160,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 $RemoteNames = $Remotes -split '\r?\n'
 $SplitSources = ($RemoteNames -ccontains "origin") -and ($RemoteNames -ccontains "upstream")
-if ($SplitSources -and $Remote -eq "upstream") {
-    Fail-Update "install_source_is_upstream"
+if ($SplitSources -and $Upstream -cne "origin/main") {
+    Fail-Update "install_source_not_fork"
 }
 Write-UpdateStatus "fetching" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
 $null = Get-GitText @("-C", $SourceRoot, "fetch", "--quiet", "--prune", "--no-tags", $Remote)

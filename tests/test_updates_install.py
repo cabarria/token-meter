@@ -282,6 +282,24 @@ class SoftwareUpdateTests(unittest.TestCase):
                 if upstream_missing:
                     self.assertIn("waiting for fork sync", status["message"].lower())
 
+    def test_windows_split_sources_requires_origin_main_before_fetching(self):
+        windows = meter.platform_services("windows", environment={}, home=r"C:\Users\example")
+        for tracking in ("upstream/main", "other/main", "origin/release/main"):
+            with self.subTest(tracking=tracking), tempfile.TemporaryDirectory() as tmp:
+                outputs = {
+                    ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"): tracking,
+                    ("rev-parse", "--abbrev-ref", "HEAD"): "main",
+                    ("remote",): "origin\nother\nupstream",
+                }
+                with mock.patch.object(meter, "_PLATFORM_SERVICES", windows), \
+                        mock.patch.object(meter.shutil, "which", return_value="git"):
+                    status = meter.check_for_software_update(
+                        checkout=tmp, runner=self.runner(outputs, []), settings_path=str(self.enabled_settings(tmp)),
+                        status_path=str(Path(tmp) / "update-status.json"),
+                    )
+                self.assertFalse(status["can_update"])
+                self.assertIn("Track origin/main", status["message"])
+
     def test_available_update_fails_closed_when_checkout_is_dirty(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = self.enabled_settings(tmp)

@@ -416,10 +416,11 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
     $SourceBranch = $SourceUpstream.Substring($Slash + 1)
     $SourceRemoteUrl = (Get-GitText @("-C", $SourceRoot, "remote", "get-url", $SourceRemote))
     $CheckRemoteUrl = (Get-GitText @("-C", $SourceRoot, "remote", "get-url", "upstream"))
-    if ($CheckRemoteUrl -and $SourceRemote -eq "upstream") {
-        if (Get-GitText @("-C", $SourceRoot, "remote", "get-url", "origin")) {
-            Fail "track the fork's main branch for installs and use upstream for update checks."
-        }
+    if ($CheckRemoteUrl -and $SourceUpstream -cne "origin/main" -and
+        (Get-GitText @("-C", $SourceRoot, "remote", "get-url", "origin"))) {
+        Fail "track origin/main for installs and use upstream for update checks."
+    }
+    if ($SourceRemote -eq "upstream") {
         $CheckRemoteUrl = ""
     }
     if ($SourceRemoteUrl -and $SourceBranch) {

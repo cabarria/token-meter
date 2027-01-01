@@ -3182,9 +3182,9 @@ def check_for_software_update(
                 _PLATFORM_SERVICES.platform_id == "windows"
                 and {"origin", "upstream"}.issubset(_run_update_git(checkout, ["remote"], runner).splitlines())
             )
-            if split_sources and remote == "upstream":
+            if split_sources and upstream != "origin/main":
                 _persist_update_status({
-                    "phase": "error", "error_code": "install_source_is_upstream", "checked_at": now,
+                    "phase": "error", "error_code": "install_source_not_fork", "checked_at": now,
                 }, status_path)
                 return software_update_status(settings_path, status_path)
             _run_update_git(

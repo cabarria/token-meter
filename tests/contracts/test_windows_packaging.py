@@ -111,14 +111,17 @@ class WindowsPackagingContracts(unittest.TestCase):
             self.assertTrue(marker.exists())
 
             marker.unlink()
-            run_git(managed, "branch", "--set-upstream-to=upstream/main", "main")
-            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
-                                    timeout=NATIVE_SHELL_TIMEOUT_S)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            denied = json.loads(status.read_text(encoding="utf-8"))
-            self.assertEqual(denied["error_code"], "install_source_is_upstream")
-            self.assertEqual(run_git(managed, "rev-parse", "HEAD"), fork_tip)
-            self.assertFalse(marker.exists())
+            run_git(managed, "remote", "add", "other", str(fork))
+            run_git(managed, "fetch", "other")
+            for source in ("upstream/main", "other/main"):
+                run_git(managed, "branch", f"--set-upstream-to={source}", "main")
+                result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                                        timeout=NATIVE_SHELL_TIMEOUT_S)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                denied = json.loads(status.read_text(encoding="utf-8"))
+                self.assertEqual(denied["error_code"], "install_source_not_fork")
+                self.assertEqual(run_git(managed, "rev-parse", "HEAD"), fork_tip)
+                self.assertFalse(marker.exists())
 
     def test_windows_quick_start_is_one_bootstrap_command(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
