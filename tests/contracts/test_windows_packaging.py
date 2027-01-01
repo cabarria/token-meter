@@ -52,6 +52,74 @@ def git_lookup_expression(script):
 
 
 class WindowsPackagingContracts(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell update helper")
+    def test_windows_update_helper_waits_for_the_fork_and_installs_the_fork_tip(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("Git required")
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test",
+                   TOKEN_METER_UPDATE_RETRY_REVISION="")
+
+        def run_git(cwd, *args):
+            result = subprocess.run([git, *args], cwd=cwd, env=env, capture_output=True, text=True,
+                                    timeout=NATIVE_SHELL_TIMEOUT_S)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        with tempfile.TemporaryDirectory(prefix="tm split updates ") as tmp:
+            root = Path(tmp)
+            upstream, fork, managed = (root / name for name in ("official", "fork", "managed"))
+            run_git(root, "init", "-b", "main", str(upstream))
+            (upstream / "scripts").mkdir()
+            (upstream / "scripts" / "install-windows.ps1").write_text(
+                'param([string]$InstallRoot)\nSet-Content -LiteralPath "$PSScriptRoot/../installed-fixture" -Value "ok"\n',
+                encoding="utf-8",
+            )
+            run_git(upstream, "add", "scripts")
+            run_git(upstream, "commit", "-m", "base")
+            base = run_git(upstream, "rev-parse", "HEAD")
+            run_git(root, "clone", "--no-local", str(upstream), str(fork))
+            run_git(root, "clone", "--no-local", str(fork), str(managed))
+            run_git(managed, "remote", "add", "upstream", str(upstream))
+            run_git(upstream, "commit", "--allow-empty", "-m", "official change")
+            run_git(fork, "commit", "--allow-empty", "-m", "fork change")
+            marker = managed / "installed-fixture"
+            status = root / "status.json"
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                       "-File", str(ROOT / "scripts" / "update-windows.ps1"), str(managed), str(status)]
+
+            def update():
+                result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                                        timeout=NATIVE_SHELL_TIMEOUT_S)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(status.read_text(encoding="utf-8"))
+
+            waiting = update()
+            self.assertEqual(waiting["phase"], "waiting_for_fork")
+            self.assertFalse(waiting["can_update"])
+            self.assertEqual(run_git(managed, "rev-parse", "HEAD"), base)
+            self.assertFalse(marker.exists())
+            run_git(fork, "fetch", "origin")
+            run_git(fork, "merge", "--no-edit", "origin/main")
+            fork_tip = run_git(fork, "rev-parse", "HEAD")
+
+            complete = update()
+            self.assertEqual(complete["phase"], "complete")
+            self.assertEqual(run_git(managed, "rev-parse", "HEAD"), fork_tip)
+            self.assertTrue(marker.exists())
+
+            marker.unlink()
+            run_git(managed, "branch", "--set-upstream-to=upstream/main", "main")
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                                    timeout=NATIVE_SHELL_TIMEOUT_S)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            denied = json.loads(status.read_text(encoding="utf-8"))
+            self.assertEqual(denied["error_code"], "install_source_is_upstream")
+            self.assertEqual(run_git(managed, "rev-parse", "HEAD"), fork_tip)
+            self.assertFalse(marker.exists())
+
     def test_windows_quick_start_is_one_bootstrap_command(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         contributing = (ROOT / "specs" / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -356,7 +424,7 @@ class WindowsPackagingContracts(unittest.TestCase):
         # guarded runner, and a script-level trap records any other stop.
         self.assertNotRegex(updater, r"(?m)^\s*& \$Git\.Source ")
         self.assertIn('"fetch", "--quiet", "--prune", "--no-tags", $Remote', updater)
-        self.assertIn('"merge", "--ff-only", \'@{upstream}\'', updater)
+        self.assertIn('"merge", "--ff-only", $script:LatestRevision', updater)
         self.assertIn('$env:GIT_TERMINAL_PROMPT = "0"', updater)
         self.assertRegex(
             updater,

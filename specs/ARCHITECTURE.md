@@ -916,6 +916,10 @@ The public installer dispatches by host:
   manages server/tray `systemd --user` services;
 - Windows stages under `%LOCALAPPDATA%\Token Meter\runtime` and manages the
   current-user Run entry plus hidden server and WinForms tray launchers.
+  A fork's managed checkout can use `upstream/main` for update notices while
+  retaining the tracked fork branch as the install source. The check and the
+  detached Windows helper both require the candidate fork revision to include
+  the fetched upstream tip before offering or applying a fast-forward.
   Work setup on supported x64 hosts reuses same-user Ollama or provisions a
   pinned, Authenticode-verified standalone build in the sibling `ollama`
   directory. A kill-on-close Windows job owns the managed process tree on

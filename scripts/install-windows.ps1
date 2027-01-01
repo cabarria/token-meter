@@ -415,6 +415,13 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
     $SourceRemote = $SourceUpstream.Substring(0, $Slash)
     $SourceBranch = $SourceUpstream.Substring($Slash + 1)
     $SourceRemoteUrl = (Get-GitText @("-C", $SourceRoot, "remote", "get-url", $SourceRemote))
+    $CheckRemoteUrl = (Get-GitText @("-C", $SourceRoot, "remote", "get-url", "upstream"))
+    if ($CheckRemoteUrl -and $SourceRemote -eq "upstream") {
+        if (Get-GitText @("-C", $SourceRoot, "remote", "get-url", "origin")) {
+            Fail "track the fork's main branch for installs and use upstream for update checks."
+        }
+        $CheckRemoteUrl = ""
+    }
     if ($SourceRemoteUrl -and $SourceBranch) {
         if (-not (Test-Path -LiteralPath $ManagedSourceRoot)) {
             & $Git.Source clone --quiet --no-local $SourceRoot $ManagedSourceRoot
@@ -450,6 +457,17 @@ if ($SourceUpstream -like "*/*" -and $SourceRoot -ne $ManagedSourceRoot) {
                 & $Git.Source -C $ManagedSourceRoot remote set-url origin $SourceRemoteUrl
             } else {
                 Fail "the managed update checkout belongs to a different upstream."
+            }
+        }
+        if ($CheckRemoteUrl) {
+            $ManagedCheckUrl = Get-GitText @("-C", $ManagedSourceRoot, "remote", "get-url", "upstream")
+            if (-not $ManagedCheckUrl) {
+                & $Git.Source -C $ManagedSourceRoot remote add upstream $CheckRemoteUrl
+                if ($LASTEXITCODE -ne 0) {
+                    Fail "the managed checkout could not configure the upstream update check."
+                }
+            } elseif ($ManagedCheckUrl -ne $CheckRemoteUrl) {
+                Fail "the managed checkout uses a different upstream for update checks."
             }
         }
         $ManagedBranch = (Get-GitText @("-C", $ManagedSourceRoot, "rev-parse", "--abbrev-ref", "HEAD"))

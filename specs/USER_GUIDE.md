@@ -614,6 +614,16 @@ model provider under its own terms.
 
 ## Software Updates
 
+On Windows, a fork checkout can track `origin/main` for installs and use a
+remote named `upstream` for checks against the original repository. Set these
+remotes in your fork checkout and run `.\scripts\install-windows.cmd` from its
+local `main`. The installer carries the check remote into its managed checkout.
+If the original repository has commits absent from the fork, the dashboard
+shows **Upstream update available** and opens Software updates. Sync the
+original branch into your fork using GitHub's **Sync fork** or a Git merge so
+the upstream commits are in the fork's history. Token Meter can then install a
+safe fast-forward from the fork.
+
 **Check for updates every 10 minutes** and **Automatically install available
 updates** are both enabled by default. They are separate controls: turning off
 automatic installation keeps checks running, while turning off checks also

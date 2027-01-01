@@ -56,7 +56,7 @@ function Write-UpdateStatus(
         latest_revision = $LatestRevision
         previous_revision = $PreviousRevision
         checked_at = $Now
-        available = $Phase -in @("fetching", "installing")
+        available = $Phase -in @("fetching", "installing", "waiting_for_fork")
         can_update = $false
         dirty = $false
         ahead = 0
@@ -154,6 +154,15 @@ if ($RetryRevision -and $RetryRevision -notmatch '^[0-9a-fA-F]{7,40}$') {
     $RetryRevision = ""
 }
 $Remote = $Upstream.Substring(0, $Upstream.IndexOf('/'))
+$Remotes = Get-GitText @("-C", $SourceRoot, "remote")
+if ($LASTEXITCODE -ne 0) {
+    Fail-Update "inspect_failed"
+}
+$RemoteNames = $Remotes -split '\r?\n'
+$SplitSources = ($RemoteNames -ccontains "origin") -and ($RemoteNames -ccontains "upstream")
+if ($SplitSources -and $Remote -eq "upstream") {
+    Fail-Update "install_source_is_upstream"
+}
 Write-UpdateStatus "fetching" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
 $null = Get-GitText @("-C", $SourceRoot, "fetch", "--quiet", "--prune", "--no-tags", $Remote)
 if ($LASTEXITCODE -ne 0) {
@@ -168,6 +177,22 @@ if (-not $script:PreviousRevision) {
 if (-not $script:CurrentRevision -or -not $script:LatestRevision) {
     Fail-Update "inspect_failed"
 }
+if ($SplitSources) {
+    $null = Get-GitText @("-C", $SourceRoot, "fetch", "--quiet", "--no-tags", "upstream",
+        "+refs/heads/main:refs/remotes/upstream/main")
+    if ($LASTEXITCODE -ne 0) {
+        Fail-Update "fetch_failed"
+    }
+    $UnmergedUpstream = Get-GitText @("-C", $SourceRoot, "rev-list", "--count",
+        "$($script:LatestRevision)..refs/remotes/upstream/main")
+    if ($LASTEXITCODE -ne 0 -or $UnmergedUpstream -notmatch '^\d+$') {
+        Fail-Update "inspect_failed"
+    }
+    if ($UnmergedUpstream -ne "0") {
+        Write-UpdateStatus "waiting_for_fork" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
+        exit 0
+    }
+}
 $Dirty = (Get-GitText @("-C", $SourceRoot, "status", "--porcelain"))
 if ($Dirty) {
     Fail-Update "dirty_checkout"
@@ -179,11 +204,14 @@ if ($script:CurrentRevision -eq $script:LatestRevision -and
 }
 
 if ($script:CurrentRevision -ne $script:LatestRevision) {
-    $null = Get-GitText @("-C", $SourceRoot, "merge", "--ff-only", '@{upstream}')
+    $null = Get-GitText @("-C", $SourceRoot, "merge", "--ff-only", $script:LatestRevision)
     if ($LASTEXITCODE -ne 0) {
         Fail-Update "diverged_checkout"
     }
     $script:CurrentRevision = (Get-GitText @("-C", $SourceRoot, "rev-parse", "HEAD"))
+    if ($script:CurrentRevision -ne $script:LatestRevision) {
+        Fail-Update "diverged_checkout"
+    }
 }
 Write-UpdateStatus "installing" "" $script:CurrentRevision $script:LatestRevision $script:PreviousRevision
 try {

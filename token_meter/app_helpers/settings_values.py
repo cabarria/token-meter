@@ -18,13 +18,16 @@ def _update_message(state, error_code="", latest_revision=""):
             if latest_revision else "A new version is ready to install."
         )
     if state == "current":
-        return "This installation matches its configured upstream."
+        return "No update is available from the tracked install branch."
+    if state == "waiting_for_fork":
+        return "Upstream update available · waiting for fork sync."
     if state == "waiting":
         return "Waiting for the first update check."
     messages = {
         "source_unavailable": "The installed source checkout is unavailable.",
         "git_unavailable": "Git is unavailable, so Token Meter cannot check for updates.",
         "upstream_unavailable": "The source checkout has no usable tracking upstream.",
+        "install_source_is_upstream": "Track the fork’s main branch for installations when using an upstream check remote.",
         "unsupported_update_branch": "Automatic updates require a main checkout tracking a remote main branch.",
         "fetch_failed": "Token Meter could not fetch the configured Git upstream.",
         "inspect_failed": "Token Meter could not compare the installed and upstream revisions.",
