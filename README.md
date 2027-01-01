@@ -200,7 +200,7 @@ See [goal measurements](specs/GOALS.md).
 
 Opt in under **Settings → Work insights** and a local
 [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) model
-in Ollama labels each request's area, kind of work, and complexity, and spots
+served by Ollama by default labels each request's area, kind of work, and complexity, and spots
 pushback. Work then shows:
 
 - **Right-sizing**: cheaper models or lower reasoning effort that would likely
@@ -228,6 +228,13 @@ existing Ollama before setup if you want Token Meter to use it. Allow about
 Ollama download and extraction. The Token Meter tray menu can pause and resume
 labeling. The managed copy stops with the Token Meter server. Windows uninstall
 retains the managed files and model alongside the retained Token Meter runtime.
+
+To use vLLM, serve a local Gemma 4 instruction checkpoint with at least 4096
+tokens of context and 20 completion log probabilities. Bind the server to
+loopback under your account and disable request logging. In **Settings → Work
+insights**, enter the served name in **Model** and the origin, such as
+`http://127.0.0.1:8000`, in **vLLM URL**. Save the settings before enabling
+labeling. When vLLM is selected, you manage the server and its GPU memory.
 
 ### Git: what shipped for the spend?
 
@@ -312,7 +319,7 @@ skills, so the package targets Claude Code.
 - Costs are estimates. Codex uses public API rates, which can differ from subscription billing.
 - Work insights, when on, send typed prompts, the end of the reply before each one,
   changed file names, and your pushed commits' messages (subject and first body line) with
-  counts of the kinds of files and lines they changed only to the local Ollama;
+  counts of the kinds of files and lines they changed only to the selected local classifier.
   Token Meter stores labels and counts, never text.
 
 Full details: [User guide](specs/USER_GUIDE.md#data-and-evidence) ·

@@ -2919,7 +2919,7 @@ def _set_work_insights_settings(values, path=None, model_consent=False):
     if not isinstance(values, dict):
         return {"ok": False, "error": "Work insight settings must be an object."}
     allowed = {"enabled", "pause", "pause_on_battery", "rate_per_minute", "backfill_days",
-               "model", "ollama_url", "areas", "reset_areas", "live_notifications"}
+               "model", "ollama_url", "vllm_url", "areas", "reset_areas", "live_notifications"}
     unknown = set(values) - allowed
     if unknown:
         return {"ok": False, "error": "Unsupported work insight setting."}
@@ -2952,12 +2952,14 @@ def _set_work_insights_settings(values, path=None, model_consent=False):
         if "model" in values:
             model = str(values["model"] or "").strip()
             if not model or len(model) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
-                raise ValueError("Use an Ollama model name such as token-meter-gemma.")
+                raise ValueError("Use a local model name such as token-meter-gemma.")
             if _work.is_legacy_model(model):
                 raise ValueError("That model is no longer supported. Use token-meter-gemma or another local model.")
             updated["model"] = model
         if "ollama_url" in values:
             updated["ollama_url"] = _work.validate_ollama_url(values["ollama_url"])
+        if "vllm_url" in values:
+            updated["vllm_url"] = _work.validate_vllm_url(values["vllm_url"])
         if values.get("reset_areas") is True:
             updated["areas"] = [dict(area) for area in _work.DEFAULT_AREAS]
         elif "areas" in values:
@@ -2984,6 +2986,8 @@ def _set_work_insights_settings(values, path=None, model_consent=False):
     except OSError:
         return {"ok": False, "error": "Token Meter could not save settings."}
     return {"ok": True, "changed": changed, "work_insights": updated,
+            "connection_changed": any(updated[key] != current[key] for key in ("model", "ollama_url", "vllm_url")),
+            "switched_to_vllm": bool(updated["vllm_url"] and not current["vllm_url"]),
             "requeue": changed and (updated["enabled"] and (
                 not current["enabled"] or updated["areas"] != current["areas"]
                 or updated["backfill_days"] != current["backfill_days"]))}
@@ -8425,7 +8429,8 @@ def work_model_change_pending(path=None):
 
 
 def start_work_setup(automatic=False):
-    if work_insights_supported() and work_insights_settings()["enabled"]:
+    settings = work_insights_settings()
+    if work_insights_supported() and settings["enabled"] and not settings.get("vllm_url"):
         if automatic and work_model_change_pending():
             return False  # The user agreed to the old model's download, not this one's.
         return work_setup().start()
@@ -8538,6 +8543,7 @@ def work_insights_public_settings(settings=None):
         "backfill_days": settings["backfill_days"],
         "model": settings["model"],
         "ollama_url": settings["ollama_url"],
+        "vllm_url": settings.get("vllm_url", ""),
         "areas": [dict(area) for area in settings["areas"]],
         "default_areas": [dict(area) for area in _work.DEFAULT_AREAS],
         "choices": {"rate_per_minute": list(_work.RATE_CHOICES),
@@ -8559,7 +8565,7 @@ def work_insights_status():
     result = {key: status[key] for key in (
         "state", "reason", "pending", "queued", "eta_s", "retry_at", "paused_until",
         "model", "model_versions", "labels", "error_at")}
-    if work_insights_supported():
+    if work_insights_supported() and not work_insights_settings().get("vllm_url"):
         result["setup"] = work_setup().status()
         result["model_change"] = work_model_change_pending()
     return result
@@ -11501,6 +11507,12 @@ class H(_api_http.ApiHttpMixin, BaseHTTPRequestHandler):
                     requeue_work_insights()
                 else:
                     notify_work_insights()
+                if result.pop("connection_changed", False):
+                    service = work_insights_service_if_started()
+                    if service is not None:
+                        service.connection_changed()
+                if result.pop("switched_to_vllm", False):
+                    stop_managed_ollama()
                 if result["work_insights"]["enabled"]:
                     start_work_setup(automatic=True)
                 elif payload.get("enabled") is False:
@@ -11514,6 +11526,8 @@ class H(_api_http.ApiHttpMixin, BaseHTTPRequestHandler):
             result = set_work_insights_settings({"pause": payload.get("duration")})
             if result.get("ok"):
                 result.pop("requeue", None)
+                result.pop("connection_changed", None)
+                result.pop("switched_to_vllm", None)
                 notify_work_insights()
                 result["work_insights"] = work_insights_public_settings()
                 result["status"] = work_insights_status()
@@ -11525,6 +11539,8 @@ class H(_api_http.ApiHttpMixin, BaseHTTPRequestHandler):
                 result = {"ok": False, "error": WORK_INSIGHTS_UNSUPPORTED_ERROR}
             elif not work_insights_settings()["enabled"]:
                 result = {"ok": False, "error": "Turn on work insights first."}
+            elif work_insights_settings().get("vllm_url"):
+                result = {"ok": False, "error": "Start your vLLM server separately."}
             else:
                 if work_model_change_pending():
                     # Choosing setup is the consent to download the new model; keep that choice.

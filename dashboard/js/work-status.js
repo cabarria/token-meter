@@ -124,7 +124,11 @@ function renderWorkStatus(payload){
  }[state]||['Ready','Up to date',progress];
  const setupRelevant=status.setup&&(WORK_SETUP_ACTIVE.includes(status.setup.state)||(status.setup.state==='failed'&&['setup_needed','backoff'].includes(status.state)));
  const setup=settings.enabled&&setupRelevant?status.setup:null,setupCopy=workSetupCopy(setup);
- const shown=setupCopy||copy;
+ let shown=setupCopy||copy;
+ if(settings.vllm_url&&state==='setup_needed')shown=['Setup','vLLM model unavailable',
+  status.reason==='endpoint_not_owned'||status.reason==='endpoint_unverified'?'Token Meter could not verify the vLLM listener belongs to your account.':'Check that vLLM is serving the configured model on this machine.'];
+ if(settings.vllm_url&&state==='backoff'&&status.reason!=='internal_error')shown=['Retrying','vLLM did not answer',copy[2]];
+ if(settings.vllm_url&&state==='throttled'&&status.reason==='low_memory')shown=['Waiting','Waiting: memory is low',`Labeling pauses until memory is available. ${progress}`];
  const off=!settings.enabled;$('w-turn-on').hidden=!off;$('w-open-settings').hidden=off;
  const pill=$('w-state');pill.dataset.state=setupCopy?(setup.state==='failed'?'setup_needed':'running'):state;pill.textContent=shown[0];
  $('w-status-title').textContent=shown[1];$('w-status-detail').textContent=shown[2];
