@@ -314,6 +314,14 @@ $('w-setup-retry').addEventListener('click',async()=>{
  try{const result=await postWorkAction('/work-insights/setup',{start:true});if(WORK){WORK.status=result.status;renderWorkStatus(WORK);}}
  catch(error){$('w-status-detail').textContent=error.message;}
 });
+const WORK_OLLAMA_DEFAULTS={num_ctx:4096,num_gpu:null,keep_alive:120,existing_only:false};
+function setWorkOllamaTuning(tuning){
+ const config={...WORK_OLLAMA_DEFAULTS,...tuning};
+ $('work-ollama-context').value=String(config.num_ctx);
+ $('work-ollama-gpu').value=config.num_gpu??'';
+ $('work-ollama-keep').value=String(config.keep_alive);
+ $('work-ollama-existing').checked=config.existing_only;
+}
 function renderWorkSettings(payload,{force=false}={}){
  if(!payload)return;
  applyWorkSupport(payload.settings?.supported);  // known here long before the first full state on a cold start
@@ -326,17 +334,23 @@ function renderWorkSettings(payload,{force=false}={}){
  $('work-enabled').checked=Boolean(settings.enabled);$('work-battery').checked=settings.pause_on_battery!==false;$('work-live-notify').checked=settings.live_notifications!==false;$('work-live-notify').disabled=!settings.enabled;$('work-live-notify').closest('label').title=settings.enabled?'':'Turn on labeling to get live-suggestion notifications.';
  $('work-model').value=settings.model||'';$('work-url').value=settings.ollama_url||'';
  $('work-vllm-url').value=settings.vllm_url||'';
+ setWorkOllamaTuning(settings.ollama_tuning);
  $('work-rate').value=String(settings.rate_per_minute||'auto');$('work-backfill').value=String(settings.backfill_days??90);
  workAreasDraft=(settings.areas||[]).map(area=>({...area}));renderWorkAreas();
 }
 function workSettingsDraft(){
- return {model:$('work-model').value.trim(),ollama_url:$('work-url').value.trim(),vllm_url:$('work-vllm-url').value.trim(),areas:(workAreasDraft||[]).map(area=>({name:area.name.split(/\s+/).join(' ').trim(),description:area.description.split(/\s+/).join(' ').trim()}))};
+ const gpu=$('work-ollama-gpu').value,keep=$('work-ollama-keep').value;
+ const ollama_tuning={num_ctx:Number($('work-ollama-context').value),num_gpu:gpu===''?null:Number(gpu),
+  keep_alive:keep===''?null:Number(keep),existing_only:$('work-ollama-existing').checked};
+ return {model:$('work-model').value.trim(),ollama_url:$('work-url').value.trim(),vllm_url:$('work-vllm-url').value.trim(),ollama_tuning,areas:(workAreasDraft||[]).map(area=>({name:area.name.split(/\s+/).join(' ').trim(),description:area.description.split(/\s+/).join(' ').trim()}))};
 }
 // Save covers the model, address, and areas; it is live only when one of them differs from what is saved.
 function workSettingsDirty(){
  const saved=WORK_SETTINGS?.settings||{},draft=workSettingsDraft();
  const savedAreas=(saved.areas||[]).map(area=>({name:area.name,description:area.description}));
- return draft.model!==(saved.model||'')||draft.ollama_url!==(saved.ollama_url||'')||draft.vllm_url!==(saved.vllm_url||'')||JSON.stringify(draft.areas)!==JSON.stringify(savedAreas);
+ return draft.model!==(saved.model||'')||draft.ollama_url!==(saved.ollama_url||'')||draft.vllm_url!==(saved.vllm_url||'')||
+  Object.entries(WORK_OLLAMA_DEFAULTS).some(([key,value])=>draft.ollama_tuning[key]!==((saved.ollama_tuning||{})[key]??value))||
+  JSON.stringify(draft.areas)!==JSON.stringify(savedAreas);
 }
 const WORK_UNSAVED_NOTE=' Other changes are not saved yet.';
 function updateWorkSaveState(){
@@ -362,14 +376,14 @@ async function saveWorkSettings(payload,message){
  try{
   const result=await postWorkAction('/settings/work-insights',payload);
   renderWorkSettings({settings:result.work_insights,status:result.status},{force:true});
-  if(kept){$('work-model').value=kept.draft.model;$('work-url').value=kept.draft.ollama_url;$('work-vllm-url').value=kept.draft.vllm_url;if(kept.areas)workAreasDraft=kept.areas;renderWorkAreas();}
+  if(kept){$('work-model').value=kept.draft.model;$('work-url').value=kept.draft.ollama_url;$('work-vllm-url').value=kept.draft.vllm_url;setWorkOllamaTuning(kept.draft.ollama_tuning);if(kept.areas)workAreasDraft=kept.areas;renderWorkAreas();}
   const unsaved=kept&&workSettingsDirty();
   $('work-settings-status').textContent=unsaved?`${message||'Saved.'}${WORK_UNSAVED_NOTE}`:message||'Saved';
   workLastLoadedAt=0;
  }catch(error){$('work-settings-status').textContent=error.message;}
 }
 $('work-areas').addEventListener('input',event=>{const input=event.target.closest('[data-area-index]');if(!input||!workAreasDraft)return;workAreasDraft[Number(input.dataset.areaIndex)][input.dataset.areaField]=input.value;updateWorkSaveState();});
-['work-model','work-url','work-vllm-url'].forEach(id=>$(id).addEventListener('input',updateWorkSaveState));
+['work-model','work-url','work-vllm-url','work-ollama-context','work-ollama-gpu','work-ollama-keep','work-ollama-existing'].forEach(id=>$(id).addEventListener('input',updateWorkSaveState));
 $('work-areas').addEventListener('click',event=>{const button=event.target.closest('[data-area-remove]');if(!button||!workAreasDraft)return;workAreasDraft.splice(Number(button.dataset.areaRemove),1);renderWorkAreas();});
 $('work-area-add').addEventListener('click',()=>{if(!workAreasDraft)return;workAreasDraft.push({name:'',description:''});renderWorkAreas();$('work-areas').querySelector('.workAreaRow:last-child input')?.focus();});
 $('work-enable-button').addEventListener('click',()=>{const box=$('work-enabled');box.checked=true;box.dispatchEvent(new Event('change'));$('work-enable-cta').hidden=true;box.focus();});

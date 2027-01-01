@@ -229,12 +229,21 @@ Ollama download and extraction. The Token Meter tray menu can pause and resume
 labeling. The managed copy stops with the Token Meter server. Windows uninstall
 retains the managed files and model alongside the retained Token Meter runtime.
 
+The Work Insights settings let you tune Ollama’s context, GPU layer limit, and
+idle timeout per request. Choose **Use existing Ollama only** to skip managed
+setup. The compact 2,048-token context uses fewer examples and may shorten long
+requests. Leave GPU layers blank for automatic placement or enter 0 for CPU
+only. An idle timeout of 0 unloads after each classification request. Daemon
+settings and other Ollama models are unaffected.
+
 To use vLLM, serve a local Gemma 4 instruction checkpoint with at least 4096
 tokens of context and 20 completion log probabilities. Bind the server to
 loopback under your account and disable request logging. In **Settings → Work
 insights**, enter the served name in **Model** and the origin, such as
 `http://127.0.0.1:8000`, in **vLLM URL**. Save the settings before enabling
-labeling. When vLLM is selected, you manage the server and its GPU memory.
+labeling. A shared vLLM server manages its own GPU memory. A dedicated local
+relay can release the GPU worker on pause or idle and start it again on
+demand. The first classification after release waits for the model to load.
 
 ### Git: what shipped for the spend?
 
