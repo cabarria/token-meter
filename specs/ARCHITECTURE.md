@@ -916,6 +916,12 @@ The public installer dispatches by host:
   manages server/tray `systemd --user` services;
 - Windows stages under `%LOCALAPPDATA%\Token Meter\runtime` and manages the
   current-user Run entry plus hidden server and WinForms tray launchers.
+  Work setup on supported x64 hosts reuses same-user Ollama or provisions a
+  pinned, Authenticode-verified standalone build in the sibling `ollama`
+  directory. A kill-on-close Windows job owns the managed process tree on
+  loopback port 11435. Windows uninstall stops the server and retains the
+  managed files and model. The tray uses the existing authenticated pause
+  action.
 
 Installers are per-user, idempotent, and never require `sudo` or security-control
 workarounds. Source-only success is insufficient for runtime changes: install,

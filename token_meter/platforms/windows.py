@@ -1,5 +1,6 @@
 """Windows per-user path, process, update, and trash policy."""
 
+import ctypes
 import ntpath
 
 from .base import (
@@ -14,6 +15,19 @@ from .base import (
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
+
+
+def memory_status():
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("remaining", ctypes.c_uint64 * 5)]
+
+    sample = MemoryStatus()
+    sample.length = ctypes.sizeof(sample)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(sample)):
+        return sample.available, sample.total, None
+    return None
 
 
 class WindowsPlatformServices:
@@ -141,4 +155,14 @@ class WindowsPlatformServices:
         return None
 
     def power_source(self):
+        class PowerStatus(ctypes.Structure):
+            _fields_ = [("ac", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                        ("percent", ctypes.c_ubyte), ("saver", ctypes.c_ubyte),
+                        ("lifetime", ctypes.c_uint32), ("full_lifetime", ctypes.c_uint32)]
+
+        if not hasattr(ctypes, "windll"):
+            return None
+        status = PowerStatus()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            return {0: "battery", 1: "ac"}.get(status.ac)
         return None

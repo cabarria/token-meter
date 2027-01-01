@@ -638,6 +638,31 @@ function Get-TokenMeterAuthHeaders {
     return @{}
 }
 
+function Set-TrayWorkPause([string]$Duration) {
+    $Headers = Get-TokenMeterAuthHeaders
+    $Update = Get-Value $script:LastState "software_update" $null
+    $Actions = Get-Value $Update "actions" $null
+    $ActionToken = [string](Get-Value $Actions "token" "")
+    if (-not $script:Connected -or -not $Headers.Authorization -or
+        $ActionToken -notmatch '^[A-Za-z0-9_-]{16,128}$') { return }
+    $Headers["X-Token-Meter-Action"] = $ActionToken
+    try {
+        Invoke-RestMethod -Uri "$($script:BaseUrl)/work-insights/pause" -Method Post -Headers $Headers `
+            -ContentType "application/json" -Body (@{ duration = $Duration } | ConvertTo-Json -Compress) `
+            -MaximumRedirection 0 -TimeoutSec 4 | Out-Null
+    } catch {
+        Open-TokenMeterUrl "$($script:BaseUrl)/#settings-work-insights"
+    }
+    Invoke-TrayRefresh
+}
+
+function Update-WorkPauseMenu($Item, $State) {
+    $Work = Get-Value $State "work_insights" $null
+    $Item.Available = [bool](Get-Value $Work "enabled" $false)
+    $Item.Tag = if (Get-Value $Work "paused" $false) { "resume" } else { "indefinite" }
+    $Item.Text = if ($Item.Tag -eq "resume") { "Resume Work insights" } else { "Pause Work insights" }
+}
+
 # /auth trades the token for the browser's session cookie, then opens the page.
 function Get-SignedInUrl([string]$Url) {
     $Token = Get-TokenMeterVerifiedToken
@@ -727,6 +752,14 @@ if ($SmokeTest) {
         $ProbePanel, $ProbePanelLabel = New-UsagePanel
         $PanelConstructed = $null -ne $ProbePanel -and $null -ne $ProbePanelLabel
         if ($PanelConstructed) { $ProbePanel.Dispose() }
+        $WorkProbe = New-Object System.Windows.Forms.ToolStripMenuItem
+        $WorkMenuStates = @(
+            foreach ($Work in @(@{ enabled = $false }, @{ enabled = $true }, @{ enabled = $true; paused = $true })) {
+                Update-WorkPauseMenu $WorkProbe ([pscustomobject]@{ work_insights = [pscustomobject]$Work })
+                if ($WorkProbe.Available) { $WorkProbe.Tag } else { "hidden" }
+            }
+        )
+        $WorkProbe.Dispose()
         [ordered]@{
             ok = $Probe.Visible -and $OpenedUrl -eq "$($script:BaseUrl)/#sessions"
             platform = "windows"
@@ -743,6 +776,7 @@ if ($SmokeTest) {
             panel_text = $PanelTextSample
             panel_text_unavailable = Format-PanelText ([pscustomobject]@{ ok = $true })
             panel_constructed = $PanelConstructed
+            work_menu_states = $WorkMenuStates
         } | ConvertTo-Json -Compress
     } finally {
         $Probe.Visible = $false
@@ -819,6 +853,8 @@ function Update-TrayMenu($State) {
     $ActivityTitle = [string](Get-Value $Activity "title" "Waiting for activity")
     $script:ActivityItem.Text = Limit-Text "Activity: $ActivityTitle" 100
 
+    Update-WorkPauseMenu $script:WorkPauseItem $State
+
     Update-RecentSessions $State
     Update-UsagePanel $State
 }
@@ -845,6 +881,7 @@ function Invoke-TrayRefresh {
             $script:RefreshFailureLogged = $true
         }
         $script:Connected = $false
+        $script:WorkPauseItem.Available = $false
         $script:NotifyIcon.Text = "Token Meter - local server unavailable"
         $script:StatusItem.Text = "Local server unavailable"
         $script:GuidanceItem.Text = "Guidance: reconnecting"
@@ -946,6 +983,12 @@ $OpenBudgets = New-Object System.Windows.Forms.ToolStripMenuItem
 $OpenBudgets.Text = "Open monthly budgets"
 $OpenBudgets.add_Click({ Open-TokenMeterUrl "$($script:BaseUrl)/#settings-budgets" })
 $Menu.Items.Add($OpenBudgets) | Out-Null
+
+$script:WorkPauseItem = New-Object System.Windows.Forms.ToolStripMenuItem
+$script:WorkPauseItem.Text = "Pause Work insights"
+$script:WorkPauseItem.Available = $false
+$script:WorkPauseItem.add_Click({ Set-TrayWorkPause $script:WorkPauseItem.Tag })
+$Menu.Items.Add($script:WorkPauseItem) | Out-Null
 
 $script:RecentMenu = New-Object System.Windows.Forms.ToolStripMenuItem
 $script:RecentMenu.Text = "Recent sessions"

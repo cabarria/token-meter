@@ -99,9 +99,10 @@ def proc_listener_owned(host, port, uid=None):
 _WINDOWS_PROBE = r"""
 $ErrorActionPreference = 'Stop'
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$rows = @(Get-NetTCPConnection -LocalAddress '{host}' -LocalPort {port} -State Listen -ErrorAction SilentlyContinue)
+$rows = @(Get-NetTCPConnection -LocalAddress @('{host}', '0.0.0.0', '::') -LocalPort {port} -State Listen -ErrorAction SilentlyContinue)
 if ($rows.Count -eq 0) {{ 'none'; exit }}
 foreach ($row in $rows) {{
+  if ($row.LocalAddress -ne '{host}' -or ({pid} -and $row.OwningProcess -ne {pid})) {{ 'other'; exit }}
   $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($row.OwningProcess)"
   $owner = if ($process) {{ Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid }} else {{ $null }}
   if (-not $owner -or $owner.Sid -ne $me) {{ 'other'; exit }}
@@ -110,14 +111,15 @@ foreach ($row in $rows) {{
 """
 
 
-def windows_listener_owned(host, port):
+def windows_listener_owned(host, port, pid=None):
     """Windows: every listener on the port must run under this account's SID."""
-    script = _WINDOWS_PROBE.format(host=str(ipaddress.ip_address(host)), port=int(port))
+    script = _WINDOWS_PROBE.format(host=str(ipaddress.ip_address(host)), port=int(port), pid=int(pid or 0))
     try:
         result = subprocess.run(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
-            input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=20, check=False,
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"},
+            timeout=20, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None

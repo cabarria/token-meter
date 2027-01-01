@@ -196,7 +196,7 @@ See [goal measurements](specs/GOALS.md).
   <img src="docs/talk/img/live-efficiency.jpg" alt="Efficiency page with output per dollar, context load, and per-model rows" width="900">
 </p>
 
-### Work: where did the money actually go? (macOS)
+### Work: where did the money actually go? (macOS and Windows x64)
 
 Opt in under **Settings → Work insights** and a local
 [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) model
@@ -221,6 +221,13 @@ Setup runs in the background: Token Meter uses your Ollama 0.34+ or installs a
 pinned, signed copy bound to `127.0.0.1`, then downloads the ~5 GB model. It
 needs about 10 GB of memory, pauses on battery or low memory, and can be paused
 from the page, Settings, or the menu bar. Labels are estimates.
+
+On Windows, Work insights requires x64 Windows 10 22H2 or newer. Start your
+existing Ollama before setup if you want Token Meter to use it. Allow about
+11 GB of free disk space for model setup and up to 4 GB more for the managed
+Ollama download and extraction. The Token Meter tray menu can pause and resume
+labeling. The managed copy stops with the Token Meter server. Windows uninstall
+retains the managed files and model alongside the retained Token Meter runtime.
 
 ### Git: what shipped for the spend?
 

@@ -1399,9 +1399,9 @@ class WorkInsightsService:
             for prompt, labels, _keys in rendered:
                 if not self._may_send(generation):
                     return 0.0
-                memory = self._memory_short()
-                if memory:
-                    return self._low_memory(settings, memory)
+                resource_wait = self._resource_wait(settings)
+                if resource_wait:
+                    return resource_wait
                 failed = self._check_digest(client, settings)
                 if failed is not None:
                     return failed
@@ -1547,7 +1547,7 @@ class WorkInsightsService:
         if pressure is not None and pressure >= PRESSURE_CRITICAL:
             return "low_memory"
         if available is None:
-            return ""
+            return "memory_unavailable" if sys.platform == "win32" else ""
         # Ollama drops the model KEEP_ALIVE_S after the last call, so a quiet model counts as not loaded.
         loaded = self.loaded and self.clock() - self.last_call_at < KEEP_ALIVE_S
         return "low_memory" if available < headroom + (0 if loaded else MODEL_MEMORY_BYTES) else ""
@@ -1579,6 +1579,18 @@ class WorkInsightsService:
         self.last_thermal = self.thermal_probe()
         return self.last_thermal is not None and self.last_thermal >= THERMAL_SERIOUS
 
+    def _resource_wait(self, settings):
+        memory = self._memory_short()
+        if memory:
+            return self._low_memory(settings, memory)
+        if sys.platform == "win32" and settings["pause_on_battery"]:
+            power = self.power_probe()
+            if power != "ac":
+                self._unload(settings)
+                self._set(STATE_THROTTLED, "on_battery" if power == "battery" else "power_unavailable", THROTTLE_WAIT_S)
+                return THROTTLE_WAIT_S
+        return 0
+
     def _throttle_reason(self, settings):
         memory = self._memory_short()
         if memory:
@@ -1588,7 +1600,10 @@ class WorkInsightsService:
         load = self.last_load = self.load_probe()
         if load is not None and load > CPU_BUSY_LIMIT:
             return "system_busy"
-        self.on_battery = self.power_probe() == "battery"
+        power = self.power_probe()
+        if sys.platform == "win32" and power is None and settings["pause_on_battery"]:
+            return "power_unavailable"
+        self.on_battery = power == "battery"
         if settings["pause_on_battery"] and self.on_battery:
             return "on_battery"
         # Only automatic pace reads idle time; a chosen pace does not need the ioreg call.
@@ -1752,9 +1767,9 @@ class WorkInsightsService:
                     if not self._may_send(generation):
                         return 0.0
                     # Checked before every call: one item takes up to six calls, minutes apart at a slow pace.
-                    memory = self._memory_short()
-                    if memory:
-                        return self._low_memory(settings, memory)
+                    resource_wait = self._resource_wait(settings)
+                    if resource_wait:
+                        return resource_wait
                     # A cheap local /api/tags lookup before every request, so a name re-pointed
                     # to a remote or cloud model is refused before any text is sent to it.
                     failed = self._check_digest(client, settings)
@@ -2260,8 +2275,11 @@ def _sysctl(name, ctype):
 
 
 def _default_memory_probe():
-    """(available bytes, total bytes, macOS pressure level 1/2/4) or None where unknown."""
+    """(available bytes, total bytes, optional pressure level) or None where unknown."""
     import ctypes
+    if sys.platform == "win32":
+        from ..platforms.windows import memory_status
+        return memory_status() or (None, None, None)
     if sys.platform != "darwin":
         return None
     total = _sysctl("hw.memsize", ctypes.c_uint64)
