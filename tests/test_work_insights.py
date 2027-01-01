@@ -495,7 +495,7 @@ class MemoryGuardTests(unittest.TestCase):
             # A loaded model only needs the headroom: 3 GB free keeps it running.
             memory[0] = (3 * self.GB, 24 * self.GB, 2)
             service.loaded = True
-            self.assertFalse(service._memory_short())
+            self.assertFalse(service._memory_short(service.settings_provider()))
 
     def test_repeated_shortfalls_wait_longer_up_to_a_cap(self):
         memory = [(1 * self.GB, 24 * self.GB, 4)]
@@ -567,10 +567,14 @@ class MemoryGuardTests(unittest.TestCase):
 
     def test_a_model_quiet_past_its_keep_alive_counts_as_unloaded(self):
         service, clock = self.service([(5 * self.GB, 24 * self.GB, 1)])
+        settings = service.settings_provider()
         service.loaded, service.last_call_at = True, clock.now - 30
-        self.assertEqual(service._memory_short(), "")  # loaded: 5 GB covers the 2.4 GB headroom
+        self.assertEqual(service._memory_short(settings), "")  # loaded: 5 GB covers the 2.4 GB headroom
+        settings["ollama_tuning"]["keep_alive"] = 30
+        self.assertEqual(service._memory_short(settings), "low_memory")
+        settings["ollama_tuning"]["keep_alive"] = W.KEEP_ALIVE_S
         service.last_call_at = clock.now - W.KEEP_ALIVE_S - 1
-        self.assertEqual(service._memory_short(), "low_memory")  # Ollama dropped it: loading needs 8.4 GB
+        self.assertEqual(service._memory_short(settings), "low_memory")  # Ollama dropped it: loading needs 8.4 GB
 
     def test_a_mac_too_small_for_the_model_says_so(self):
         service, clock = self.service([(7 * self.GB, 8 * self.GB, 1)])

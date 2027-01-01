@@ -1661,7 +1661,7 @@ class WorkInsightsService:
             if key not in requeued:
                 self._remove_backlog(key)
 
-    def _memory_short(self):
+    def _memory_short(self, settings):
         """The low-memory reason when loading (or keeping) the model could push this Mac into swapping, else ""."""
         memory = self.memory_probe()
         if not memory:
@@ -1705,7 +1705,7 @@ class WorkInsightsService:
         return self.last_thermal is not None and self.last_thermal >= THERMAL_SERIOUS
 
     def _resource_wait(self, settings):
-        memory = self._memory_short()
+        memory = self._memory_short(settings)
         if memory:
             return self._low_memory(settings, memory)
         if sys.platform == "win32" and settings["pause_on_battery"]:
@@ -1717,7 +1717,7 @@ class WorkInsightsService:
         return 0
 
     def _throttle_reason(self, settings):
-        memory = self._memory_short()
+        memory = self._memory_short(settings)
         if memory:
             return memory
         if self._too_warm():
