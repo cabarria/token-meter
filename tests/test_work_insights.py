@@ -495,7 +495,7 @@ class MemoryGuardTests(unittest.TestCase):
             # A loaded model only needs the headroom: 3 GB free keeps it running.
             memory[0] = (3 * self.GB, 24 * self.GB, 2)
             service.loaded = True
-            self.assertFalse(service._memory_short())
+            self.assertFalse(service._memory_short(service.settings_provider()))
 
     def test_repeated_shortfalls_wait_longer_up_to_a_cap(self):
         memory = [(1 * self.GB, 24 * self.GB, 4)]
@@ -567,10 +567,14 @@ class MemoryGuardTests(unittest.TestCase):
 
     def test_a_model_quiet_past_its_keep_alive_counts_as_unloaded(self):
         service, clock = self.service([(5 * self.GB, 24 * self.GB, 1)])
+        settings = service.settings_provider()
         service.loaded, service.last_call_at = True, clock.now - 30
-        self.assertEqual(service._memory_short(), "")  # loaded: 5 GB covers the 2.4 GB headroom
+        self.assertEqual(service._memory_short(settings), "")  # loaded: 5 GB covers the 2.4 GB headroom
+        settings["ollama_tuning"]["keep_alive"] = 30
+        self.assertEqual(service._memory_short(settings), "low_memory")
+        settings["ollama_tuning"]["keep_alive"] = W.KEEP_ALIVE_S
         service.last_call_at = clock.now - W.KEEP_ALIVE_S - 1
-        self.assertEqual(service._memory_short(), "low_memory")  # Ollama dropped it: loading needs 8.4 GB
+        self.assertEqual(service._memory_short(settings), "low_memory")  # Ollama dropped it: loading needs 8.4 GB
 
     def test_a_mac_too_small_for_the_model_says_so(self):
         service, clock = self.service([(7 * self.GB, 8 * self.GB, 1)])
@@ -1505,6 +1509,32 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
 
 
 class VllmClientTests(unittest.TestCase):
+    def test_idle_control_requires_a_same_user_listener(self):
+        client = W.VllmClient("http://localhost", "classifier", owner_check=lambda *_: True)
+        with mock.patch.object(client, "_request", return_value={"released": True}) as request:
+            self.assertTrue(client.unload())
+            self.assertEqual(request.call_args.args[:2], ("POST", "/token-meter/vllm/idle"))
+            request.side_effect = W.ClassifierError("setup", "model_missing")
+            self.assertTrue(client.unload())  # shared servers do not implement the control
+            request.side_effect = W.ClassifierError("transport", "server_error")
+            self.assertFalse(client.unload())
+        with mock.patch.object(client, "verify_owner", side_effect=W.ClassifierError("setup", "endpoint_not_owned")), \
+                mock.patch.object(client, "_request") as request:
+            self.assertFalse(client.unload())
+            request.assert_not_called()
+
+    def test_already_paused_worker_releases_a_preloaded_dedicated_model(self):
+        settings = dict(W.default_settings(), enabled=True, paused_until="indefinite",
+                        vllm_url="http://127.0.0.1:8000")
+        with tempfile.TemporaryDirectory() as directory:
+            worker = W.WorkInsightsService(os.path.join(directory, "labels.db"), lambda: settings)
+            with mock.patch.object(W.VllmClient, "unload", side_effect=[False, True]) as release:
+                worker.step()
+                worker.step()
+                worker.step()
+                self.assertEqual(release.call_count, 2)
+                self.assertEqual(worker.state, W.STATE_PAUSED)
+
     def test_settings_round_trip_and_skip_managed_ollama(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(meter, "work_insights_supported", return_value=True):
             path = os.path.join(directory, "settings.json")
@@ -1552,6 +1582,27 @@ class VllmClientTests(unittest.TestCase):
 
 
 class OllamaClientTests(unittest.TestCase):
+    def test_request_applies_only_the_selected_ollama_tuning(self):
+        client = W.OllamaClient("http://localhost", "classifier", tuning={
+            "num_ctx": 2048, "num_gpu": 0, "keep_alive": 30,
+        })
+        with mock.patch.object(client, "_request", return_value={}) as request:
+            client.classify("synthetic", 2)
+        payload = request.call_args.args[2]
+        self.assertEqual(payload["keep_alive"], 30)
+        self.assertIs(payload["truncate"], False)
+        self.assertEqual(payload["options"], {"temperature": 0, "num_predict": 1, "num_ctx": 2048, "num_gpu": 0})
+
+    def test_compact_prompts_keep_the_question_and_fit_with_dense_state(self):
+        settings = W.default_settings()
+        for name in ("correction", "commit_type", "area"):
+            for part in W.prompt_parts(W.question_for(name, settings)):
+                prompt, labels, keys = W.render_prompt(("例!7\\ " * 1600) + "tail", part, num_ctx=2048)
+                self.assertLessEqual(W.estimate_tokens(prompt), 2048 - 256)
+                self.assertIn("tail", prompt)
+                self.assertIn(W._json(part["instructions"]), prompt)
+                self.assertEqual(len(labels), len(keys))
+
     def setUp(self):
         self.server = meter.TokenMeterHTTPServer(("127.0.0.1", 0), FakeOllama)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1902,6 +1953,20 @@ class AppContractTests(unittest.TestCase):
         self.assertNotIn("(default)</option><option value=10>", page)  # 5 is no longer the default
         self.assertIn("rate_per_minute:event.target.value==='auto'?'auto':Number(event.target.value)", page)
 
+    def test_ollama_tuning_persists_and_blocks_managed_setup(self):
+        self.assertEqual(meter.work_insights_settings(self.settings)["ollama_tuning"], W.DEFAULT_OLLAMA_TUNING)
+        for bad in ([], {"num_ctx": 2048.0}, {"num_gpu": True}, {"keep_alive": -1}, {"unknown": 1}):
+            self.assertFalse(meter.set_work_insights_settings({"ollama_tuning": bad}, self.settings)["ok"])
+        values = {"ollama_tuning": {"num_ctx": 2048, "num_gpu": 20, "keep_alive": 30, "existing_only": True}}
+        self.assertTrue(meter.set_work_insights_settings(values, self.settings)["changed"])
+        self.assertFalse(meter.set_work_insights_settings(values, self.settings)["changed"])
+        settings = meter.work_insights_settings(self.settings)
+        self.assertEqual(settings["ollama_tuning"], values["ollama_tuning"])
+        with mock.patch.object(meter, "work_insights_settings", return_value=dict(settings, enabled=True)), \
+                mock.patch.object(meter, "work_setup") as managed:
+            self.assertFalse(meter.start_work_setup(automatic=True))
+        managed.assert_not_called()
+
     def test_settings_round_trip_validation_and_pause(self):
         supported = mock.patch.object(meter, "work_insights_supported", return_value=True)
         supported.start()
@@ -2232,6 +2297,8 @@ process.stdout.write(JSON.stringify({
 const fs=require('fs');const page=fs.readFileSync(process.argv[1],'utf8');
 function extract(name){let start=page.indexOf(`function ${name}(`);let i=page.indexOf('{',start),depth=0;for(;i<page.length;i++){if(page[i]==='{')depth++;else if(page[i]==='}'&&--depth===0)return page.slice(start,i+1);}}
 const nodes={'work-model':{value:'token-meter-gemma'},'work-url':{value:'http://127.0.0.1:11434'},'work-vllm-url':{value:''},'work-save':{disabled:false},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
+Object.assign(nodes,{'work-ollama-context':{value:'4096'},'work-ollama-gpu':{value:''},'work-ollama-keep':{value:'120'},'work-ollama-existing':{checked:false}});
+const WORK_OLLAMA_DEFAULTS={num_ctx:4096,num_gpu:null,keep_alive:120,existing_only:false};
 var WORK_UNSAVED_NOTE=' Other changes are not saved yet.';var WORK_SETTINGS={settings:{model:'token-meter-gemma',ollama_url:'http://127.0.0.1:11434',areas:[{name:'A',description:'a',extra:1}]}};
 var workAreasDraft=[{name:'A',description:'a'}];
 eval(['workSettingsDraft','workSettingsDirty','updateWorkSaveState'].map(extract).join('\\n'));
@@ -2241,6 +2308,7 @@ nodes['work-model'].value='other';check();const unsaved=nodes['work-settings-sta
 nodes['work-model'].value='token-meter-gemma ';check();
 const resaved=nodes['work-settings-status'].textContent;workAreasDraft[0].description='b';check();workAreasDraft[0].description='a  ';check();
 nodes['work-vllm-url'].value='http://localhost:8000';check();nodes['work-vllm-url'].value='';check();
+nodes['work-ollama-gpu'].value='0';check();nodes['work-ollama-gpu'].value='';check();
 workAreasDraft[0].description='a';workAreasDraft.push({name:'',description:''});check();
 workAreasDraft.pop();check();
 WORK_SETTINGS=null;check();
@@ -2249,7 +2317,7 @@ process.stdout.write(JSON.stringify({out,unsaved,resaved}));
         got = json.loads(subprocess.run(["node", "-e", script, page_path], capture_output=True, text=True,
                                         check=True).stdout)
         # disabled when saved; live after a change; spaces are not a change; areas count; null = disabled
-        self.assertEqual(got["out"], [True, False, True, False, True, False, True, False, True, True])
+        self.assertEqual(got["out"], [True, False, True, False, True, False, True, False, True, False, True, True])
         self.assertEqual((got["unsaved"], got["resaved"]), ("Unsaved changes", ""))
         with open(page_path, encoding="utf-8") as handle:
             page = handle.read()
@@ -2262,14 +2330,16 @@ process.stdout.write(JSON.stringify({out,unsaved,resaved}));
 const fs=require('fs');const page=fs.readFileSync(process.argv[1],'utf8');
 function extract(name){let start=page.indexOf(`async function ${name}(`);if(start<0)start=page.indexOf(`function ${name}(`);let i=page.indexOf('{',start),depth=0;for(;i<page.length;i++){if(page[i]==='{')depth++;else if(page[i]==='}'&&--depth===0)return page.slice(start,i+1);}}
 const nodes={'work-model':{value:'m'},'work-url':{value:'u'},'work-vllm-url':{value:''},'work-save':{disabled:true},'work-settings-status':{textContent:''}};const $=id=>nodes[id];
+Object.assign(nodes,{'work-ollama-context':{value:'4096'},'work-ollama-gpu':{value:''},'work-ollama-keep':{value:'120'},'work-ollama-existing':{checked:false}});
+const WORK_OLLAMA_DEFAULTS={num_ctx:4096,num_gpu:null,keep_alive:120,existing_only:false};
 const saved={model:'m',ollama_url:'u',areas:[{name:'A',description:'a'}],pause_on_battery:true};
 var WORK_UNSAVED_NOTE=' Other changes are not saved yet.';var WORK_SETTINGS={settings:saved},workAreasDraft=[{name:'A',description:'a'}],workLastLoadedAt=1;
 function renderWorkAreas(){updateWorkSaveState();}
-function renderWorkSettings(payload){WORK_SETTINGS=payload;nodes['work-model'].value=payload.settings.model;nodes['work-url'].value=payload.settings.ollama_url;workAreasDraft=payload.settings.areas.map(a=>({...a}));renderWorkAreas();}
+function renderWorkSettings(payload){WORK_SETTINGS=payload;nodes['work-model'].value=payload.settings.model;nodes['work-url'].value=payload.settings.ollama_url;setWorkOllamaTuning(payload.settings.ollama_tuning);workAreasDraft=payload.settings.areas.map(a=>({...a}));renderWorkAreas();}
 const sent=[];async function postWorkAction(path,payload){sent.push(payload);const {reset_areas,...rest}=payload;Object.assign(saved,rest);return {work_insights:{...saved},status:{}};}
-eval(['workSettingsDraft','workSettingsDirty','updateWorkSaveState','saveWorkSettings'].map(extract).join('\\n'));
+eval(['setWorkOllamaTuning','workSettingsDraft','workSettingsDirty','updateWorkSaveState','saveWorkSettings'].map(extract).join('\\n'));
 (async()=>{
- nodes['work-model'].value='new-model';workAreasDraft[0].description='edited';updateWorkSaveState();
+ nodes['work-model'].value='new-model';nodes['work-ollama-keep'].value='30';workAreasDraft[0].description='edited';updateWorkSaveState();
  await saveWorkSettings({pause_on_battery:false});
  const afterToggle={model:nodes['work-model'].value,area:workAreasDraft[0].description,save:nodes['work-save'].disabled,line:nodes['work-settings-status'].textContent};
  await saveWorkSettings(workSettingsDraft());
@@ -2289,6 +2359,7 @@ eval(['workSettingsDraft','workSettingsDirty','updateWorkSaveState','saveWorkSet
                                               "line": "Saved. Other changes are not saved yet."})
         self.assertEqual(out["sent"][0], {"pause_on_battery": False})  # the toggle alone
         self.assertEqual(out["sent"][1]["model"], "new-model")
+        self.assertEqual(out["sent"][1]["ollama_tuning"]["keep_alive"], 30)
         self.assertEqual(out["after"], {"model": "new-model", "save": True, "line": "Saved"})
         self.assertEqual(out["enabled"], "On. Labeling starts in the background. Other changes are not saved yet.")
         self.assertEqual(out["undone"], "")

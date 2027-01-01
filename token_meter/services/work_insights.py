@@ -78,8 +78,9 @@ QUESTION_VERSIONS = {"work_type": "g1", "area": "g1", "complexity": "g2",
                      "correction": "g2", "turn": PROMPT_VERSION}
 MIN_GAP_S = 0.25
 NUM_CTX = 4_096
-KEEP_ALIVE = "2m"
 KEEP_ALIVE_S = 120
+DEFAULT_OLLAMA_TUNING = {"num_ctx": NUM_CTX, "num_gpu": None, "keep_alive": KEEP_ALIVE_S,
+                         "existing_only": False}
 # A request to a model that is not in memory first loads ~5 GB from disk, and a fresh Ollama also prepares
 # its GPU code then; that can take minutes on an older Mac, and a timeout would cancel the load every time.
 COLD_LOAD_TIMEOUT_S = 300.0
@@ -390,6 +391,26 @@ def validate_vllm_url(value):
     return "" if value == "" else validate_ollama_url(value, backend="vLLM", default_port=8000)
 
 
+def normalize_ollama_tuning(raw, strict=False):
+    tuning = dict(DEFAULT_OLLAMA_TUNING)
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("Ollama tuning must be an object.")
+        return tuning
+    for key, value in raw.items():
+        valid = {
+            "num_ctx": type(value) is int and value in (2048, NUM_CTX),
+            "num_gpu": value is None or (type(value) is int and 0 <= value <= 256),
+            "keep_alive": type(value) is int and 0 <= value <= 600,
+            "existing_only": isinstance(value, bool),
+        }.get(key, False)
+        if valid:
+            tuning[key] = value
+        elif strict:
+            raise ValueError("Choose a supported Ollama context, GPU layer limit, or idle timeout.")
+    return tuning
+
+
 def default_settings():
     return {
         "enabled": False,
@@ -401,10 +422,15 @@ def default_settings():
         "backfill_days": 90,
         "model": DEFAULT_MODEL,
         "ollama_url": DEFAULT_URL,
+        "ollama_tuning": dict(DEFAULT_OLLAMA_TUNING),
         "vllm_url": "",
         "areas": [dict(area) for area in DEFAULT_AREAS],
         "areas_version": AREAS_VERSION,
     }
+
+
+def ollama_tuning(settings):
+    return DEFAULT_OLLAMA_TUNING if settings.get("vllm_url") else settings.get("ollama_tuning", DEFAULT_OLLAMA_TUNING)
 
 
 def normalize_settings(raw):
@@ -412,6 +438,7 @@ def normalize_settings(raw):
     settings = default_settings()
     if not isinstance(raw, dict):
         return settings
+    settings["ollama_tuning"] = normalize_ollama_tuning(raw.get("ollama_tuning"))
     if isinstance(raw.get("enabled"), bool):
         settings["enabled"] = raw["enabled"]
     paused = raw.get("paused_until")
@@ -617,11 +644,13 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
 
 
-def render_prompt(state, part):
+def render_prompt(state, part, num_ctx=NUM_CTX):
     """Render the lettered raw Gemma prompt. Returns (raw prompt, labels, answer keys).
 
     Worked examples, when the part has them, come first as earlier user and model turns.
     """
+    if num_ctx < NUM_CTX:
+        return compact_prompt(state, part, num_ctx - 256)
     labels = _labels(len(part["options"]))
     keys = [key for key, _rendered in part["options"]]
     lines = "".join(f"{label}: {_json(rendered)}\n" for label, (_key, rendered) in zip(labels, part["options"]))
@@ -634,6 +663,25 @@ def render_prompt(state, part):
                     for example, answer in part.get("shots") or ())
     prompt = f"<|turn>system\n{SYSTEM_PROMPT}<turn|>\n{shots}{ask(state)}<|turn>model\nAnswer:\n"
     return prompt, labels, keys
+
+
+def compact_prompt(state, part, budget):
+    # Keep the instructions and option definitions intact. Reserve room for live evidence first.
+    shots = list(part.get("shots") or ())
+    part = dict(part, shots=shots)
+    while shots and estimate_tokens(render_prompt("", part)[0]) > budget - 512:
+        shots.pop()
+    original = state
+    result = render_prompt(state, part)
+    limit = len(state)
+    while estimate_tokens(result[0]) > budget:
+        if limit == 0:
+            raise ClassifierError("item", "rejected")
+        limit = limit * 2 // 3
+        tail = limit // 3
+        state = f"{original[:limit - tail]} [...] {original[-tail:]}" if tail else original[:limit]
+        result = render_prompt(state, part)
+    return result
 
 
 def read_distribution(response, labels, temperature=READ_TEMPERATURE):
@@ -773,6 +821,10 @@ class LoopbackClient:
 class OllamaClient(LoopbackClient):
     validate_url = staticmethod(validate_ollama_url)
 
+    def __init__(self, url, model, owner_check=None, *, tuning=None):
+        super().__init__(url, model, owner_check)
+        self.tuning = tuning or DEFAULT_OLLAMA_TUNING
+
     def version(self):
         return self._request("GET", "/api/version", timeout=2.0)
 
@@ -791,11 +843,21 @@ class OllamaClient(LoopbackClient):
     def classify(self, prompt, timeout):
         # Raw mode: the prompt already carries Gemma's turn markers, so no chat template is applied.
         payload = {
-            "model": self.model, "prompt": prompt, "raw": True, "stream": False, "keep_alive": KEEP_ALIVE,
+            "model": self.model, "prompt": prompt, "raw": True, "stream": False,
+            "keep_alive": self.tuning["keep_alive"],
             "logprobs": True, "top_logprobs": 20,
-            "options": {"temperature": 0, "num_predict": 1, "num_ctx": NUM_CTX},
+            "options": {"temperature": 0, "num_predict": 1, "num_ctx": self.tuning["num_ctx"]},
         }
-        return self._request("POST", "/api/generate", payload, timeout=timeout)
+        if self.tuning["num_gpu"] is not None:
+            payload["options"]["num_gpu"] = self.tuning["num_gpu"]
+        if self.tuning["num_ctx"] < NUM_CTX:
+            payload["truncate"] = False
+        response = self._request("POST", "/api/generate", payload, timeout=timeout)
+        if self.tuning["num_ctx"] < NUM_CTX and isinstance(response, dict):
+            tokens = response.get("prompt_eval_count")
+            if type(tokens) is int and tokens >= self.tuning["num_ctx"] - 1:
+                raise ClassifierError("item", "rejected")
+        return response
 
     def resident(self):
         """True when Ollama lists this model as loaded in memory."""
@@ -819,7 +881,8 @@ class VllmClient(LoopbackClient):
 
     def model_digest(self):
         self.verify_owner()
-        catalog = self._request("GET", "/v1/models", timeout=5.0)
+        # A dedicated relay may start its GPU worker before returning the catalog.
+        catalog = self._request("GET", "/v1/models", timeout=COLD_LOAD_TIMEOUT_S)
         models = catalog.get("data") if isinstance(catalog, dict) else None
         for entry in models if isinstance(models, list) else ():
             if isinstance(entry, dict) and entry.get("id") == self.model and not entry.get("parent"):
@@ -831,6 +894,7 @@ class VllmClient(LoopbackClient):
         raise ClassifierError("setup", "model_missing")
 
     def classify(self, prompt, timeout):
+        self.verify_owner()
         result = self._request("POST", "/v1/completions", {
             "model": self.model, "prompt": prompt, "stream": False, "temperature": 0,
             "max_tokens": 1, "logprobs": 20,
@@ -844,7 +908,13 @@ class VllmClient(LoopbackClient):
             raise ClassifierError("item", "no_logprobs") from None
 
     def unload(self):
-        """The separately managed server owns model residency."""
+        """Release a dedicated worker. Standard vLLM servers have no such control."""
+        try:
+            self.verify_owner()
+            result = self._request("POST", "/token-meter/vllm/idle", {}, timeout=30.0)
+        except ClassifierError as error:
+            return error.reason == "model_missing"
+        return isinstance(result, dict) and result.get("released") is True
 
 
 # ---------------------------------------------------------------- ledger
@@ -1142,6 +1212,7 @@ class WorkInsightsService:
         self.retry_at = 0.0
         self.model_digest = ""
         self.loaded = False
+        self._vllm_released = None
         self.labels_version = 0
         self.generation = 0
         self._snapshot = None
@@ -1445,8 +1516,9 @@ class WorkInsightsService:
             self._drop_commit(key)
             return 0.0
         question = question_for("commit_type", settings)
-        rendered = [render_prompt(text, part) for part in prompt_parts(question)]
         try:
+            rendered = [render_prompt(text, part, ollama_tuning(settings)["num_ctx"])
+                        for part in prompt_parts(question)]
             distributions = []
             for prompt, labels, _keys in rendered:
                 if not self._may_send(generation, settings):
@@ -1457,7 +1529,9 @@ class WorkInsightsService:
                 failed = self._check_digest(client, settings)
                 if failed is not None:
                     return failed
-                warm = self.loaded and self.clock() - self.last_call_at < KEEP_ALIVE_S
+                if settings.get("vllm_url") and not self._may_send(generation, settings):
+                    return 0.0
+                warm = self._warm(settings)
                 timeout = min(60.0, 10.0 + len(prompt) / 1000.0) if warm else COLD_LOAD_TIMEOUT_S
                 self.pacer.consume()
                 started = self.monotonic()
@@ -1587,7 +1661,7 @@ class WorkInsightsService:
             if key not in requeued:
                 self._remove_backlog(key)
 
-    def _memory_short(self):
+    def _memory_short(self, settings):
         """The low-memory reason when loading (or keeping) the model could push this Mac into swapping, else ""."""
         memory = self.memory_probe()
         if not memory:
@@ -1600,8 +1674,7 @@ class WorkInsightsService:
             return "low_memory"
         if available is None:
             return "memory_unavailable" if sys.platform == "win32" else ""
-        # Ollama drops the model KEEP_ALIVE_S after the last call, so a quiet model counts as not loaded.
-        loaded = self.loaded and self.clock() - self.last_call_at < KEEP_ALIVE_S
+        loaded = self._warm(settings)
         return "low_memory" if available < headroom + (0 if loaded else MODEL_MEMORY_BYTES) else ""
 
     def _pace(self, settings):
@@ -1632,7 +1705,7 @@ class WorkInsightsService:
         return self.last_thermal is not None and self.last_thermal >= THERMAL_SERIOUS
 
     def _resource_wait(self, settings):
-        memory = self._memory_short()
+        memory = self._memory_short(settings)
         if memory:
             return self._low_memory(settings, memory)
         if sys.platform == "win32" and settings["pause_on_battery"]:
@@ -1644,7 +1717,7 @@ class WorkInsightsService:
         return 0
 
     def _throttle_reason(self, settings):
-        memory = self._memory_short()
+        memory = self._memory_short(settings)
         if memory:
             return memory
         if self._too_warm():
@@ -1672,14 +1745,23 @@ class WorkInsightsService:
         self.retry_at = self.clock() + retry_in if retry_in else 0.0
 
     def _unload(self, settings):
-        if self.loaded:
+        if settings.get("vllm_url"):
+            endpoint = (settings["vllm_url"], settings["model"])
+            if self._vllm_released != endpoint and self._client(settings).unload():
+                self._vllm_released = endpoint
+        elif self.loaded:
             self._client(settings).unload()
-            self.loaded = False
+        self.loaded = False
 
     def _client(self, settings):
         if settings.get("vllm_url"):
             return VllmClient(settings["vllm_url"], settings["model"])
+        if self.client_factory is OllamaClient:
+            return OllamaClient(settings["ollama_url"], settings["model"], tuning=ollama_tuning(settings))
         return self.client_factory(settings["ollama_url"], settings["model"])
+
+    def _warm(self, settings):
+        return self.loaded and self.clock() - self.last_call_at < ollama_tuning(settings)["keep_alive"]
 
     def _low_memory(self, settings, reason="low_memory"):
         """Free the model's memory and wait; each scheduled recheck that is still short waits twice as long."""
@@ -1687,7 +1769,9 @@ class WorkInsightsService:
         resident = getattr(client, "resident", None)
         # The model can still be resident from before a restart; unload it only when Ollama lists it, so the
         # unload request itself never loads it.
-        if self.loaded or (resident is not None and resident()):
+        if settings.get("vllm_url"):
+            self._unload(settings)
+        elif self.loaded or (resident is not None and resident()):
             client.unload()
         self.loaded = False
         now = self.clock()
@@ -1705,7 +1789,7 @@ class WorkInsightsService:
             if (not settings["enabled"] or is_paused(settings, self.clock())
                     or generation != self.generation
                     or any(settings.get(key) != selected.get(key)
-                           for key in ("model", "ollama_url", "vllm_url"))):
+                           for key in ("model", "ollama_url", "vllm_url", "ollama_tuning"))):
                 return False
             # Re-read on every pass, so a rest that outlasts a cool reading uses the fresh state: a warmer Mac
             # rests longer from this call on, and a Mac that got too warm stops here (the next step unloads).
@@ -1721,6 +1805,8 @@ class WorkInsightsService:
     def _check_digest(self, client, settings):
         """Re-read the local model entry (cheap); refuses remote or cloud models before any request."""
         try:
+            if settings.get("vllm_url"):
+                self._vllm_released = None
             digest = client.model_digest()
         except ClassifierError as error:
             return self._fail_global(error)
@@ -1735,6 +1821,8 @@ class WorkInsightsService:
         generation = self.generation
         now = self.clock()
         if not settings["enabled"]:
+            if settings.get("vllm_url"):
+                self._unload(settings)
             with self.lock:
                 self.queue.clear()
                 self.queued.clear()
@@ -1768,7 +1856,7 @@ class WorkInsightsService:
             if self._commit_turn:
                 item = None
         if item is None and commit is None:
-            if self.state in (STATE_SETUP, STATE_BACKOFF):
+            if self.state in (STATE_SETUP, STATE_BACKOFF) and not settings.get("vllm_url"):
                 failed = self._check_digest(client, settings)
                 if failed is not None:
                     return failed
@@ -1819,8 +1907,8 @@ class WorkInsightsService:
             parts = prompt_parts(question)
             if hint_only:
                 parts = parts[:1]  # the hint is the first-order answer; the other order is only for the stored label
-            rendered = [render_prompt(state, part) for part in parts]
             try:
+                rendered = [render_prompt(state, part, ollama_tuning(settings)["num_ctx"]) for part in parts]
                 distributions = []
                 for prompt, labels, _keys in rendered:
                     if not self._may_send(generation, settings):
@@ -1833,8 +1921,10 @@ class WorkInsightsService:
                     failed = self._check_digest(client, settings)
                     if failed is not None:
                         return failed
+                    if settings.get("vllm_url") and not self._may_send(generation, settings):
+                        return 0.0
                     # Decided after the pacing wait, which can outlast the keep-alive.
-                    warm = self.loaded and self.clock() - self.last_call_at < KEEP_ALIVE_S
+                    warm = self._warm(settings)
                     timeout = min(60.0, 10.0 + len(prompt) / 1000.0) if warm else COLD_LOAD_TIMEOUT_S
                     self.pacer.consume()
                     started = self.monotonic()
@@ -2278,6 +2368,7 @@ class WorkInsightsService:
         with self.lock:
             self.transport_failures = 0
             self.loaded = False  # a new or restarted Ollama has nothing in memory
+            self._vllm_released = None
             if self.state in (STATE_BACKOFF, STATE_SETUP):
                 self.retry_at = 0.0
         self.wake.set()

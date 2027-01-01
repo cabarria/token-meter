@@ -825,7 +825,11 @@ otherwise setup reason `endpoint_not_owned`, `endpoint_unverified` when the prob
 decide, or `unreachable` when nothing listens). An explicitly configured
 vLLM server uses the same loopback, ownership, redirect, and response size
 checks. Its model catalog must advertise the configured base model before each
-completion. The user maintains the local checkpoint and server lifecycle.
+completion. A dedicated loopback relay may implement
+`POST /token-meter/vllm/idle` with a JSON `{"released": true}` acknowledgement
+and start its worker on a model catalog read. It must serialize lifecycle
+changes with inference and only control its own worker. A standard vLLM server
+does not implement this optional endpoint.
 vLLM completion log probabilities feed the same readout as Ollama. The ledger, logs, and
 projections carry labels and reason codes only; `/work` and session tags are
 allowlisted aggregates and enums.
